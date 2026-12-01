@@ -1,0 +1,482 @@
+{
+  "_readme": [
+    "Synthetic rows served by fakeapi.mjs. Nothing here mirrors production —",
+    "invent freely. Date tokens (@date, @date+2, @ts, @ts-1, @now) are resolved",
+    "at server start so the data is always relative to today.",
+    "The staff_profiles row marked __self is the signed-in user: fakeapi rewrites",
+    "its user_id to the fake session's sub and its role to --role.",
+    "Tables absent from this file return [] — screens show their empty state.",
+    "Embedded refs (guest:guests(...), unit:units(...)) are pre-nested by hand,",
+    "because the stub does no joins.",
+    "properties.region is null on purpose: the Takvim's default 'Ana Grup' view",
+    "shows only region == null properties, so any other value hides every unit row."
+  ],
+  "tables": {
+    "staff_profiles": [
+      {
+        "__self": true,
+        "user_id": "placeholder-overwritten-by-fakeapi",
+        "full_name": "Agent Sürücü",
+        "role": "SUPER_ADMIN",
+        "property_id": null,
+        "region": null,
+        "access_scope": "ALL",
+        "phone": "5551112233",
+        "salary": 0,
+        "created_at": "@now"
+      }
+    ],
+    "properties": [
+      {
+        "id": "10000000-0000-4000-8000-000000000001",
+        "name": "Test Otel (sahte veri)",
+        "type": "HOTEL",
+        "address": "Test Mah. 1. Sok. No:1",
+        "manager_user_id": null,
+        "photo_paths": [],
+        "region": null,
+        "created_at": "@now"
+      },
+      {
+        "id": "10000000-0000-4000-8000-000000000002",
+        "name": "Test Daire (sahte veri)",
+        "type": "APARTMENT",
+        "address": "Test Mah. 2. Sok. No:2",
+        "manager_user_id": null,
+        "photo_paths": [],
+        "region": null,
+        "created_at": "@now"
+      }
+    ],
+    "units": [
+      {
+        "id": "20000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "name": "101",
+        "room_type": "DOUBLE",
+        "capacity": 2,
+        "base_price": 2500,
+        "catalog_url": null,
+        "photo_paths": [],
+        "created_at": "@now"
+      },
+      {
+        "id": "20000000-0000-4000-8000-000000000002",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "name": "102",
+        "room_type": "TRIPLE",
+        "capacity": 3,
+        "base_price": 3200,
+        "catalog_url": null,
+        "photo_paths": [],
+        "created_at": "@now"
+      },
+      {
+        "id": "20000000-0000-4000-8000-000000000003",
+        "property_id": "10000000-0000-4000-8000-000000000002",
+        "name": "Daire A",
+        "room_type": "2+1",
+        "capacity": 4,
+        "base_price": 4000,
+        "catalog_url": null,
+        "photo_paths": [],
+        "created_at": "@now"
+      }
+    ],
+    "guests": [
+      {
+        "id": "30000000-0000-4000-8000-000000000001",
+        "full_name": "Ayşe Test",
+        "tc_kimlik_encrypted": null,
+        "passport_encrypted": null,
+        "phone": "5551110001",
+        "email": "ayse@example.test",
+        "address": "Test adres",
+        "nationality": "TR",
+        "is_problematic": false,
+        "problematic_note": null,
+        "consent_given_at": "@now",
+        "consent_version": "v1",
+        "created_at": "@now",
+        "created_by": null
+      },
+      {
+        "id": "30000000-0000-4000-8000-000000000002",
+        "full_name": "Mehmet Test",
+        "tc_kimlik_encrypted": null,
+        "passport_encrypted": null,
+        "phone": "5551110002",
+        "email": null,
+        "address": null,
+        "nationality": "TR",
+        "is_problematic": true,
+        "problematic_note": "Sahte veri — sorunlu misafir rozeti testi",
+        "consent_given_at": "@now",
+        "consent_version": "v1",
+        "created_at": "@now",
+        "created_by": null
+      }
+    ],
+    "reservations": [
+      {
+        "id": "40000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "unit_id": "20000000-0000-4000-8000-000000000001",
+        "guest_id": "30000000-0000-4000-8000-000000000001",
+        "stay_start": "@ts",
+        "stay_end": "@ts+3",
+        "status": "active",
+        "stay_type": "OVERNIGHT",
+        "total_amount": 7500,
+        "deposit": 2000,
+        "auto_debit": false,
+        "created_by": "00000000-0000-4000-8000-000000000001",
+        "created_at": "@now",
+        "notified_2d_before": null,
+        "late_checkout_hours": 0,
+        "google_event_id": null,
+        "cari_blocked": false,
+        "deleted_property_name": null,
+        "deleted_unit_name": null,
+        "note": "Sahte rezervasyon — sürücü testi",
+        "guest": {
+          "full_name": "Ayşe Test",
+          "phone": "5551110001"
+        },
+        "unit": {
+          "name": "101",
+          "property_id": "10000000-0000-4000-8000-000000000001"
+        },
+        "property": {
+          "name": "Test Otel (sahte veri)",
+          "type": "HOTEL"
+        }
+      },
+      {
+        "id": "40000000-0000-4000-8000-000000000002",
+        "property_id": "10000000-0000-4000-8000-000000000002",
+        "unit_id": "20000000-0000-4000-8000-000000000003",
+        "guest_id": "30000000-0000-4000-8000-000000000002",
+        "stay_start": "@ts+2",
+        "stay_end": "@ts+5",
+        "status": "upcoming",
+        "stay_type": "OVERNIGHT",
+        "total_amount": 12000,
+        "deposit": 0,
+        "auto_debit": true,
+        "created_by": "00000000-0000-4000-8000-000000000001",
+        "created_at": "@now",
+        "notified_2d_before": null,
+        "late_checkout_hours": 0,
+        "google_event_id": null,
+        "cari_blocked": false,
+        "deleted_property_name": null,
+        "deleted_unit_name": null,
+        "note": null,
+        "guest": {
+          "full_name": "Mehmet Test",
+          "phone": "5551110002"
+        },
+        "unit": {
+          "name": "Daire A",
+          "property_id": "10000000-0000-4000-8000-000000000002"
+        },
+        "property": {
+          "name": "Test Daire (sahte veri)",
+          "type": "APARTMENT"
+        }
+      },
+      {
+        "id": "40000000-0000-4000-8000-000000000003",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "unit_id": "20000000-0000-4000-8000-000000000002",
+        "guest_id": "30000000-0000-4000-8000-000000000002",
+        "stay_start": "@ts-2",
+        "stay_end": "@ts",
+        "status": "completed",
+        "stay_type": "OVERNIGHT",
+        "total_amount": 3000,
+        "deposit": 0,
+        "auto_debit": false,
+        "created_by": "00000000-0000-4000-8000-000000000001",
+        "created_at": "@now",
+        "notified_2d_before": null,
+        "late_checkout_hours": 0,
+        "google_event_id": null,
+        "cari_blocked": false,
+        "deleted_property_name": null,
+        "deleted_unit_name": null,
+        "note": "Sahte veri — Tamamlandı doğmuş, sonra uzatılmış konaklama",
+        "guest": {
+          "full_name": "Mehmet Test",
+          "phone": "5551110002"
+        },
+        "unit": {
+          "name": "102",
+          "property_id": "10000000-0000-4000-8000-000000000001"
+        },
+        "property": {
+          "name": "Test Otel (sahte veri)",
+          "type": "HOTEL"
+        }
+      },
+      {
+        "id": "40000000-0000-4000-8000-000000000004",
+        "property_id": "10000000-0000-4000-8000-000000000002",
+        "unit_id": "20000000-0000-4000-8000-000000000003",
+        "guest_id": "30000000-0000-4000-8000-000000000002",
+        "stay_start": "@ts-2",
+        "stay_end": "@ts-1",
+        "status": "completed",
+        "stay_type": "OVERNIGHT",
+        "total_amount": 1500,
+        "deposit": 0,
+        "auto_debit": false,
+        "created_by": "00000000-0000-4000-8000-000000000001",
+        "created_at": "@now",
+        "notified_2d_before": null,
+        "late_checkout_hours": 0,
+        "google_event_id": null,
+        "cari_blocked": false,
+        "deleted_property_name": null,
+        "deleted_unit_name": null,
+        "note": "Sahte veri — Tamamlandı doğmuş, sonra uzatılmış konaklama",
+        "guest": {
+          "full_name": "Mehmet Test",
+          "phone": "5551110002"
+        },
+        "unit": {
+          "name": "Daire A",
+          "property_id": "10000000-0000-4000-8000-000000000002"
+        },
+        "property": {
+          "name": "Test Daire (sahte veri)",
+          "type": "APARTMENT"
+        }
+      }
+    ],
+    "housekeeping_tasks": [
+      {
+        "id": "50000000-0000-4000-8000-000000000001",
+        "unit_id": "20000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "status": "DIRTY",
+        "assigned_to": null,
+        "notes": "Sahte temizlik görevi",
+        "created_at": "@now",
+        "updated_at": "@now"
+      },
+      {
+        "id": "50000000-0000-4000-8000-000000000002",
+        "unit_id": "20000000-0000-4000-8000-000000000002",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "status": "CLEAN",
+        "assigned_to": null,
+        "notes": "Sahte: konaklama bitmeden ÖNCE temizlendi",
+        "updated_by": null,
+        "created_at": "@ts-2",
+        "updated_at": "@ts-2"
+      },
+      {
+        "id": "50000000-0000-4000-8000-000000000003",
+        "unit_id": "20000000-0000-4000-8000-000000000003",
+        "property_id": "10000000-0000-4000-8000-000000000002",
+        "status": "CLEAN",
+        "assigned_to": null,
+        "notes": "Sahte: konaklama bittikten SONRA temizlendi",
+        "updated_by": null,
+        "created_at": "@now",
+        "updated_at": "@now"
+      }
+    ],
+    "cash_accounts": [
+      {
+        "id": "70000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "name": "Genel Kasa (sahte veri)",
+        "account_type": "CASH",
+        "currency": "TRY",
+        "region": null,
+        "created_at": "@now"
+      }
+    ],
+    "cash_transactions": [
+      {
+        "id": "71000000-0000-4000-8000-000000000001",
+        "account_id": "70000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "direction": "IN",
+        "amount": 7500,
+        "description": "Sahte tahsilat",
+        "created_by": "00000000-0000-4000-8000-000000000001",
+        "created_at": "@now"
+      }
+    ],
+    "ledger_entries": [
+      {
+        "id": "80000000-0000-4000-8000-000000000002",
+        "guest_id": "30000000-0000-4000-8000-000000000001",
+        "reservation_id": "40000000-0000-4000-8000-000000000001",
+        "type": "PAYMENT",
+        "amount": 2000,
+        "currency": "TRY",
+        "note": "Ödeme — Nakit (onaylandı)",
+        "created_by": "00000000-0000-4000-8000-000000000001",
+        "created_at": "@ts-1",
+        "payment_collection_id": "81000000-0000-4000-8000-000000000001",
+        "payment_collection": {
+          "method": "CASH",
+          "created_at": "@ts-1"
+        }
+      },
+      {
+        "id": "80000000-0000-4000-8000-000000000001",
+        "guest_id": "30000000-0000-4000-8000-000000000001",
+        "reservation_id": "40000000-0000-4000-8000-000000000001",
+        "type": "DEBT",
+        "amount": 7500,
+        "currency": "TRY",
+        "note": "Otomatik borçlandırma (giriş)",
+        "created_by": null,
+        "created_at": "@ts-2",
+        "payment_collection_id": null,
+        "payment_collection": null
+      }
+    ],
+    "notifications": [
+      {
+        "id": "60000000-0000-4000-8000-000000000001",
+        "user_id": "00000000-0000-4000-8000-000000000001",
+        "type": "GENEL",
+        "title": "Sahte bildirim",
+        "body": "fakeapi tarafından üretildi",
+        "link": "/reservations",
+        "read_at": null,
+        "created_at": "@now"
+      }
+    ],
+    "payment_collections": [
+      {
+        "id": "81000000-0000-4000-8000-000000000001",
+        "reservation_id": "40000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "collected_by_user_id": "00000000-0000-4000-8000-000000000001",
+        "receipt_photo_path": null,
+        "amount": 2000,
+        "method": "CASH",
+        "status": "CONFIRMED",
+        "confirmed_by": "00000000-0000-4000-8000-000000000001",
+        "confirmed_at": "@ts-1",
+        "created_at": "@ts-1",
+        "reservation": {
+          "guest": {
+            "full_name": "Ayşe Test"
+          },
+          "unit": {
+            "name": "101"
+          }
+        },
+        "property": {
+          "name": "Test Otel (sahte veri)",
+          "type": "HOTEL",
+          "region": null
+        }
+      },
+      {
+        "id": "81000000-0000-4000-8000-000000000002",
+        "reservation_id": "40000000-0000-4000-8000-000000000001",
+        "property_id": "10000000-0000-4000-8000-000000000001",
+        "collected_by_user_id": "00000000-0000-4000-8000-000000000001",
+        "receipt_photo_path": null,
+        "amount": 3000,
+        "method": "TRANSFER",
+        "status": "UNCONFIRMED",
+        "confirmed_by": null,
+        "confirmed_at": null,
+        "created_at": "@now",
+        "reservation": {
+          "guest": {
+            "full_name": "Ayşe Test"
+          },
+          "unit": {
+            "name": "101"
+          }
+        },
+        "property": {
+          "name": "Test Otel (sahte veri)",
+          "type": "HOTEL",
+          "region": null
+        }
+      }
+    ]
+  },
+  "rpc": {
+    "list_staff_directory": [],
+    "get_public_unit_gallery": {
+      "id": "20000000-0000-4000-8000-000000000001",
+      "name": "101",
+      "room_type": "DOUBLE",
+      "capacity": 2,
+      "base_price": 2500,
+      "photo_paths": [
+        "fake/one.jpg",
+        "fake/two.jpg"
+      ],
+      "property_id": "10000000-0000-4000-8000-000000000001",
+      "property_name": "Test Otel (sahte veri)",
+      "property_type": "HOTEL",
+      "property_address": "Test Mah. 1. Sok. No:1"
+    },
+    "collect_payment": "81000000-0000-4000-8000-000000000009",
+    "cleaning_snapshot": {
+      "server_now": "@now",
+      "marks": [
+        {
+          "unit_id": "20000000-0000-4000-8000-000000000001",
+          "status": "DIRTY",
+          "updated_at": "@now",
+          "updated_by": null
+        },
+        {
+          "unit_id": "20000000-0000-4000-8000-000000000002",
+          "status": "CLEAN",
+          "updated_at": "@ts-2",
+          "updated_by": null
+        },
+        {
+          "unit_id": "20000000-0000-4000-8000-000000000003",
+          "status": "CLEAN",
+          "updated_at": "@now",
+          "updated_by": null
+        }
+      ],
+      "stays": [
+        {
+          "unit_id": "20000000-0000-4000-8000-000000000001",
+          "stay_end": "@ts+3",
+          "stay_type": "OVERNIGHT",
+          "late_checkout_hours": 0,
+          "status": "active",
+          "completed_at": null
+        },
+        {
+          "unit_id": "20000000-0000-4000-8000-000000000002",
+          "stay_end": "@ts",
+          "stay_type": "OVERNIGHT",
+          "late_checkout_hours": 0,
+          "status": "completed",
+          "completed_at": null
+        },
+        {
+          "unit_id": "20000000-0000-4000-8000-000000000003",
+          "stay_end": "@ts-1",
+          "stay_type": "OVERNIGHT",
+          "late_checkout_hours": 0,
+          "status": "completed",
+          "completed_at": null
+        }
+      ]
+    },
+    "find_guest_by_identity": []
+  }
+}
