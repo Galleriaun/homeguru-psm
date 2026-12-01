@@ -9,17 +9,22 @@ This file replaces the earlier 2026-10-07 handoffs. Since 2026-12-01 it is commi
 If you are a Claude session working for someone **other than the owner**, these rules apply on top of `CLAUDE.md`. The app is in daily use by real staff, with real money and guest personal data (KVKK). Move slowly, and ask instead of assuming. **When unsure, stop and ask your user. Do not guess, and do not "just try it".**
 
 **Needs the owner's explicit approval first.** Your user's word alone is not enough for these. Ask your user to get the owner's OK in writing:
-- Anything that reaches `main` or the live site: push, merge, re-running a deploy, `workflow_dispatch`.
 - Any SQL on the production database, read-only or not. Write it and hand it over; the owner runs it.
 - Anything in the Supabase dashboard: Edge Functions, secrets, Auth settings, storage, extensions, members.
 - New, rotated or exposed keys and secrets, and any change to `.github/workflows/`, repo settings or branch rules.
 - Dependency upgrades beyond a lockfile-only patch (see "Known dependency debt" in `CLAUDE.md`).
 - Deleting anything: files, branches, tables, rows, storage objects.
 
+**Pushing to `main` (no owner approval needed, but these checks are)**
+- A push to `main` redeploys the live site. **Before every push, run all four and push only if all four pass:** `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. Never push with a failing or skipped check, and never comment out a test to make it pass.
+- The deploy runs the tests again and doesn't update the site if they fail. That's a safety net, not a reason to skip the local run.
+- After the push, check that the GitHub run's `build`, `test` and `deploy` jobs are all green, and tell your user. If the live site breaks, `git revert` the commit and push again at once.
+- If a change touches the database, it must not go live before the owner has run its migration. Say so, and wait.
+- Bigger changes go on a branch first. Never `git push --force`, and never rewrite history on `main`.
+
 **Always**
-- Work on your own branch and open a pull request. Never commit to `main`, never `git push --force`, and never try to get around the branch rule or a failing check.
-- Stage files by name; never `git add -A`. Keep each pull request to one change, and say in it what was tested and how.
-- Tests first (`CLAUDE.md`). Run `npm test`, `npm run typecheck`, `npm run lint` and `npm run build` before asking for review, and report failures as they are.
+- Stage files by name; never `git add -A`. One change per commit, with a message that says what changed and how it was tested.
+- Tests first (`CLAUDE.md`), and report failures as they are.
 - New migrations take the next free number. 148 is the last one applied as of 2026-12-01; check `supabase/migrations/` and this file before choosing one. Add the smoke-test `PASS` block first. Never apply a migration yourself.
 - Check the UI only with the local test app (`.claude/skills/run-homeguru-pms/`, made-up data). Never log in to production, and never use real guest or staff data in tests, screenshots, commits or pull requests.
 - The repo is public: no keys, passwords, e-mails, phone numbers or guest data in code, commits, pull requests or this file.

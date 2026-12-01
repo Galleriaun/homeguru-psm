@@ -20,7 +20,7 @@ Property Management System for HomeGuru, a multi-property short-term rental busi
 **Git**
 - Never `git add -A`. Stage an explicit file list, then check `git status --short`. Unfinished work often sits in the working tree.
 - Never put `Co-Authored-By` or any Claude attribution in a commit message or PR body.
-- Commit and push only when the owner asks. A push to `main` redeploys the live site.
+- Commit and push only when your user asks. A push to `main` redeploys the live site, so **before every push run `npm test`, `npm run typecheck`, `npm run lint` and `npm run build`, and push only if all four pass.** Afterwards confirm the GitHub run's `build`, `test` and `deploy` jobs are green. Database changes go live only after the owner has run their migration.
 
 **Production**
 - Never log in to or write to the production Supabase database. Read-only diagnostic SQL may be *handed to the owner to run*, and it must return no guest or staff names.
