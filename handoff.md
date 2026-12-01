@@ -4,7 +4,35 @@ Project: `C:\Users\Lrx\homeguru-pms` (Vite + React + TS + Supabase, deployed to 
 
 This file replaces the earlier 2026-10-07 handoffs. Since 2026-12-01 it is committed (owner's decision, so collaborators' Claude sessions can read it). The repo is public: never write secrets, guests' or staff's personal data, or production keys in it.
 
+## READ FIRST — Claude sessions run by a collaborator (added 2026-12-01)
+
+If you are a Claude session working for someone **other than the owner**, these rules apply on top of `CLAUDE.md`. The app is in daily use by real staff, with real money and guest personal data (KVKK). Move slowly, and ask instead of assuming. **When unsure, stop and ask your user. Do not guess, and do not "just try it".**
+
+**Needs the owner's explicit approval first.** Your user's word alone is not enough for these. Ask your user to get the owner's OK in writing:
+- Anything that reaches `main` or the live site: push, merge, re-running a deploy, `workflow_dispatch`.
+- Any SQL on the production database, read-only or not. Write it and hand it over; the owner runs it.
+- Anything in the Supabase dashboard: Edge Functions, secrets, Auth settings, storage, extensions, members.
+- New, rotated or exposed keys and secrets, and any change to `.github/workflows/`, repo settings or branch rules.
+- Dependency upgrades beyond a lockfile-only patch (see "Known dependency debt" in `CLAUDE.md`).
+- Deleting anything: files, branches, tables, rows, storage objects.
+
+**Always**
+- Work on your own branch and open a pull request. Never commit to `main`, never `git push --force`, and never try to get around the branch rule or a failing check.
+- Stage files by name; never `git add -A`. Keep each pull request to one change, and say in it what was tested and how.
+- Tests first (`CLAUDE.md`). Run `npm test`, `npm run typecheck`, `npm run lint` and `npm run build` before asking for review, and report failures as they are.
+- New migrations take the next free number. 148 is the last one applied as of 2026-12-01; check `supabase/migrations/` and this file before choosing one. Add the smoke-test `PASS` block first. Never apply a migration yourself.
+- Check the UI only with the local test app (`.claude/skills/run-homeguru-pms/`, made-up data). Never log in to production, and never use real guest or staff data in tests, screenshots, commits or pull requests.
+- The repo is public: no keys, passwords, e-mails, phone numbers or guest data in code, commits, pull requests or this file.
+- Don't rewrite the owner's sections of this file. Add your notes under a dated heading of your own at the end.
+
 ## Where things stand
+
+**GO-LIVE DONE on 2026-12-01 — the bullets below this box are the state BEFORE it, kept as history.**
+- Owner ran 146, 147, 148 in the SQL editor → all three `OK`; then the whole `rls_smoke_test.sql` → `ALL TESTS PASSED (rolled back)` (incl. PASS 36–38). *(owner's word)*
+- Owner deployed the new `send-push` from the dashboard. Test call through `supabase/tests/send_push_test.sql` (request 66175) answered `200 {"sent":3,"total":3,"muted":0,"expired":0}` — the `muted` key exists only in the new function — and the pop-up arrived. *(owner's word + the reply they pasted)*
+- The 54-file batch is pushed as `8fbdfd3`; GitHub's `build`, `test` and `deploy` jobs all succeeded and the site answers 200. *(checked)*
+- The Uzat / Geç Çıkış reload workaround is no longer needed; Çıkış Yap now logs out only that device.
+- **Still open after go-live:** (1) the owner's three checks under "The owner's checks after go-live" — check 1: phone still logged in right after Çıkış Yap on the PC (owner, 2026-12-01); the after-an-hour look, check 2 and check 3 not reported yet; (2) DONE 2026-12-01 — the owner ran the query "Tamamlandı although their end is still ahead" after go-live: no rows, nothing to fix; (3) 146's KB figure was not noted — if the Temizlik screen feels slow, rerun 146's summary or measure one refresh; (4) `supabase/tests/send_push_test.sql` stays untracked on purpose (it takes a login e-mail; the repo is public).
 
 Each line says how it is known. "Checked" = read from git / the folder at the time of writing. "Owner's word" = the agent cannot see production.
 
