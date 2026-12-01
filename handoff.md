@@ -21,6 +21,8 @@ Each line says how it is known. "Checked" = read from git / the folder at the ti
 - **Until the whole go-live is done, Çıkış Yap on one device still logs every device out** (within an hour), and the Bildirim Ayarları switches are still shared by the account.
 - **The local harness is stopped** (`driver.mjs down` was run); nothing is listening on 5173 / 54341 / 9222. *(checked at the time)*
 
+- **2026-12-01: lockfile-only security update committed on its own** (`npm audit fix`, no `--force`; npm audit 22 → 12). React Router 6.30.4 → 6.30.6 (+ @remix-run/router 1.23.4) is the only change in the live bundle: `navigate()` / `<Link>` no longer pass outside addresses through; every in-app path resolves exactly as before (old/new router compared on the app's link shapes). The batch above was re-checked on top of it — `npm test` 1,273, typecheck, lint, build green; local test app smoke + back-navigation + deep link + RECEPTION redirect clean. The batch's `git add` list is unchanged (it never included `package-lock.json`). Still open: React Router v7 (2 alerts), vite 5 → 8 + vite-plugin-pwa, typescript-eslint 7 → 8, glob / workbox-build — all owed, none in this update.
+
 **First step of the next session:** ask the owner where the go-live stands (below), for the KB number 146 printed, and whether the `send-push` deploy went through. Do not assume any step was run. If everything is done, confirm the deploy run on GitHub (it now has a `test` job — a red mark means the site was NOT updated), then do "After go-live" in both sections below. If the owner reports an error, see "If a step fails".
 
 ## Go-live order (owner) — database first, then the function, then the app
