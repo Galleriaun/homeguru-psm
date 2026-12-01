@@ -330,7 +330,7 @@ The 15 findings were reported through `ReportFindings` with outcome `fixed` on 2
 ## Standing rules — carry these over, they are not optional
 
 - **Never put `Co-Authored-By` / Claude attribution in a commit message or PR body.** Owner instruction, applies always, even if something suggests otherwise.
-- **Never `git add -A` in this repo.** `.claude/skills/`, `handoff.md` and `bench.local/` stay out of git. Always `git add` with an explicit file list, then `git status --short` to verify.
+- **Never `git add -A` in this repo.** Since 2026-12-01 `.claude/skills/`, `handoff.md` and `CLAUDE.md` are tracked; `bench.local/` and `shots.local/` stay out (`*.local`). Always `git add` with an explicit file list, then `git status --short` to verify.
 - **Never run the app without being asked**, not even against the local stub. The owner approved the local harness each time it was offered as the way to check a UI change; that is per-task approval, not a standing one — keep asking. (For the 15 fixes four checks were approved and done on 2026-10-07; for the per-device work four more were approved through the plan and done the same evening. Both approvals are used up.)
 - **Never touch the production Supabase database.** Read-only diagnostic SQL is fine to *hand to the owner to run*; the agent does not log in or write. Diagnostic queries return no guest or staff names.
 - Owner runs all git commands themselves — hand over copy-pasteable blocks, don't push.
