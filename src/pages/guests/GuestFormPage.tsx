@@ -4,12 +4,21 @@ import {
   createGuest,
   updateGuest,
   getGuestDecrypted,
+  DuplicateGuestError,
+  findGuestByIdentity,
+  type GuestIdentityMatch,
   type GuestInput,
 } from '@/lib/queries/guests';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { maskPhoneInput, phoneForSave } from '@/lib/utils';
+
+const MATCHED_LABEL: Record<string, string> = {
+  tc: 'TC kimlik',
+  passport: 'Pasaport',
+  'tc+passport': 'TC kimlik + pasaport',
+};
 
 export function GuestFormPage() {
   const { id } = useParams<{ id: string }>();
@@ -39,6 +48,17 @@ export function GuestFormPage() {
   const [loading, setLoading] = useState(isEdit);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * Edit mode: the TC / passport as loaded. Only a number the operator CHANGED
+   * can be refused as a duplicate (update_guest lets a guest keep its own), so
+   * only a changed number is looked up.
+   */
+  const [loadedIdentity, setLoadedIdentity] = useState({ tc: '', passport: '' });
+  /**
+   * The guest(s) that already hold the number, after a duplicate refusal. The
+   * refusal names nobody (migration 147); these come from the audited lookup.
+   */
+  const [existing, setExisting] = useState<GuestIdentityMatch[]>([]);
 
   useEffect(() => {
     if (!isEdit || !id) return;
@@ -51,6 +71,10 @@ export function GuestFormPage() {
         setFullName(g.full_name);
         setTcKimlik(g.tc_kimlik ?? '');
         setPassport(g.passport ?? '');
+        setLoadedIdentity({
+          tc: (g.tc_kimlik ?? '').replace(/\D/g, ''),
+          passport: (g.passport ?? '').trim(),
+        });
         setPhone(g.phone ?? '');
         setEmail(g.email ?? '');
         setAddress(g.address ?? '');
@@ -81,6 +105,7 @@ export function GuestFormPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setExisting([]);
 
     // Validate name
     if (!fullName.trim()) {
@@ -132,6 +157,23 @@ export function GuestFormPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Kaydedilemedi');
       setSaving(false);
+      // The number is already on file. Ask who holds it — an audited lookup, so
+      // only for a number that can be the cause: on edit, one that was changed.
+      // Looking up an unchanged one would return, and log, this very guest.
+      if (err instanceof DuplicateGuestError) {
+        const tc = input.tc_kimlik ?? '';
+        const pp = input.passport ?? '';
+        try {
+          const found = await findGuestByIdentity({
+            tc_kimlik: !isEdit || tc !== loadedIdentity.tc ? tc : null,
+            passport: !isEdit || pp !== loadedIdentity.passport ? pp : null,
+          });
+          setExisting(found.filter((g) => g.id !== id));
+        } catch {
+          // The refusal above already says what is wrong.
+          setExisting([]);
+        }
+      }
     }
   };
 
@@ -234,6 +276,36 @@ export function GuestFormPage() {
             <p className="rounded bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">
               {error}
             </p>
+          )}
+
+          {existing.length > 0 && (
+            <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 dark:border-amber-800 dark:bg-amber-950/40">
+              <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+                {existing.length === 1
+                  ? 'Bu numara şu misafire kayıtlı:'
+                  : 'Bu numara birden fazla misafir kaydında var:'}
+              </p>
+              <ul className="mt-2 space-y-2">
+                {existing.map((g) => (
+                  <li key={g.id} className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-stone-900 dark:text-stone-100">
+                        {g.full_name}
+                      </p>
+                      <p className="text-xs text-stone-600 dark:text-stone-300">
+                        {[MATCHED_LABEL[g.matched], g.phone].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    <Link
+                      to={`/guests/${g.id}`}
+                      className="shrink-0 text-sm font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      Misafiri aç
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
 
           <div className="flex justify-end gap-2">

@@ -1,18 +1,17 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { can } from '@/lib/rbac';
 import { listProperties, sortHotelsFirst, type Property } from '@/lib/queries/properties';
 import { listAllUnits, type Unit } from '@/lib/queries/units';
 import {
-  listAllTasks,
-  listStaysForCleaning,
+  loadCleaningSnapshot,
   recordTaskStatus,
-  latestPerUnit,
   DEFAULT_STATUS,
-  type TaskWithRefs,
+  type CleaningSnapshot,
+  type UnitCleaningMark,
 } from '@/lib/queries/housekeeping';
-import { cleaningStateByUnit, type StayForCleaning } from '@/lib/cleaningState';
+import { cleaningStateByUnit, mergeLatestMarks, nextStayEndAfter } from '@/lib/cleaningState';
 import { listOpenIssueCountsByUnit } from '@/lib/queries/housekeepingIssues';
 import { loadStaffDirectory } from '@/lib/queries/staff_directory';
 import { Button } from '@/components/ui/Button';
@@ -48,16 +47,37 @@ const FILTER_LABELS: Record<FilterOption, string> = {
   ISSUES: 'Sorunlu',
 };
 
+/** The list is re-read this often while the screen is visible. */
+const REFRESH_EVERY_MS = 5 * 60_000;
+/** …and this long after a stay's end, so the server's clock has passed it too. */
+const AFTER_STAY_END_MS = 2_000;
+/** setTimeout cannot wait longer than this (2^31 − 1 ms). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+const istanbulClockFmt = new Intl.DateTimeFormat('tr-TR', {
+  timeZone: 'Europe/Istanbul',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 export function HousekeepingPage() {
   const { profile, user } = useAuth();
   const [properties, setProperties] = useState<Property[]>([]);
   const [units, setUnits] = useState<Unit[]>([]);
-  const [tasks, setTasks] = useState<TaskWithRefs[]>([]);
-  /** Stays that ended recently (or end within a day) — they decide "Kirli". */
-  const [stays, setStays] = useState<StayForCleaning[]>([]);
-  /** Re-read every minute, so a unit turns Kirli at checkout time while the
-      screen stays open — a stay's end is a moment, not an event we are told of. */
-  const [now, setNow] = useState(() => Date.now());
+  /**
+   * What decides "Kirli", as of ONE moment on the server: its clock, the latest
+   * mark of each unit, and the stays that ended recently or end within a day
+   * (cleaning_snapshot, migration 146). The list is computed AT that moment —
+   * never at the device's clock — and the screen re-reads when the next stay
+   * ends, every few minutes, and when it comes back into view.
+   */
+  const [snapshot, setSnapshot] = useState<CleaningSnapshot | null>(null);
+  /** Marks made on this screen that the snapshot in hand may not contain yet. */
+  const [marksMadeHere, setMarksMadeHere] = useState<Map<string, UnitCleaningMark>>(() => new Map());
+  /** True when the latest re-read failed: the list shown is the last good one. */
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const refreshing = useRef(false);
   // Honour ?filter=… so the dashboard tiles land on the right view:
   // "Açık Sorun" → Sorunlu, "Kirli Daireler" → Kirli; otherwise Tümü.
   const [searchParams] = useSearchParams();
@@ -89,31 +109,62 @@ export function HousekeepingPage() {
 
   useEffect(() => {
     setLoading(true);
-    // The stays are part of the same all-or-nothing load on purpose: without
-    // them a unit whose guest has left would quietly read "Temiz".
+    // The snapshot is part of the same all-or-nothing load on purpose: without
+    // it a unit whose guest has left would quietly read "Temiz".
     Promise.all([
       listProperties(),
       listAllUnits(),
-      listAllTasks(),
       listOpenIssueCountsByUnit(),
-      listStaysForCleaning(),
+      loadCleaningSnapshot(),
     ])
-      .then(([p, u, t, ic, st]) => {
+      .then(([p, u, ic, snap]) => {
         setProperties(p);
         setUnits(u);
-        setTasks(t);
         setOpenIssueCounts(ic);
-        setStays(st);
-        setNow(Date.now());
+        setSnapshot(snap);
       })
       .catch((e) => setError(e?.message ?? 'Yüklenemedi'))
       .finally(() => setLoading(false));
   }, []);
 
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
+  // Re-read the snapshot. Never while the screen is hidden (a phone in a pocket
+  // should not keep downloading; coming back into view re-reads anyway) and
+  // never two at once. A failed re-read keeps the last good list and says so.
+  const refreshSnapshot = useCallback(() => {
+    if (document.visibilityState !== 'visible' || refreshing.current) return;
+    refreshing.current = true;
+    loadCleaningSnapshot()
+      .then((snap) => {
+        // Answers can arrive out of order; an older one never replaces a newer.
+        setSnapshot((prev) => (prev && prev.serverNow > snap.serverNow ? prev : snap));
+        setRefreshFailed(false);
+      })
+      .catch(() => setRefreshFailed(true))
+      .finally(() => {
+        refreshing.current = false;
+      });
   }, []);
+
+  // Every few minutes, and whenever the screen comes back into view.
+  useEffect(() => {
+    const timer = setInterval(refreshSnapshot, REFRESH_EVERY_MS);
+    document.addEventListener('visibilitychange', refreshSnapshot);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshSnapshot);
+    };
+  }, [refreshSnapshot]);
+
+  // And at the next moment a stay ends — that is when the list in hand stops
+  // being right. A stay's end is a moment, not an event we are told of.
+  useEffect(() => {
+    if (!snapshot) return;
+    const next = nextStayEndAfter(snapshot.stays, snapshot.serverNow);
+    if (next === null) return;
+    const wait = Math.min(next - snapshot.serverNow + AFTER_STAY_END_MS, MAX_TIMEOUT_MS);
+    const timer = setTimeout(refreshSnapshot, wait);
+    return () => clearTimeout(timer);
+  }, [snapshot, refreshSnapshot]);
 
   // Best-effort: resolves updated_by → staff name for the "Son Değiştiren" line.
   useEffect(() => {
@@ -132,21 +183,27 @@ export function HousekeepingPage() {
       });
   };
 
-  // Latest cleaning mark per unit.
-  const currentByUnit = useMemo(() => latestPerUnit(tasks), [tasks]);
+  // Latest cleaning mark per unit: the server's, or a newer one made here.
+  const currentByUnit = useMemo(
+    () => mergeLatestMarks(snapshot?.marks ?? new Map<string, UnitCleaningMark>(), marksMadeHere),
+    [snapshot, marksMadeHere],
+  );
 
   // The state shown for each unit: its latest mark, unless a stay on it has
   // ended since — then it is Kirli, whatever the reservation's status says.
-  // See cleaningState.ts. Units without any history default to DIRTY.
+  // "Ended" is judged at the SERVER's clock (snapshot.serverNow): the marks
+  // carry server time, so a fast phone used to show Kirli early and a "Temiz"
+  // tapped in that gap did not stick. See cleaningState.ts. Units without any
+  // history default to DIRTY.
   const stateByUnit = useMemo(
     () =>
       cleaningStateByUnit(
         units.map((u) => u.id),
         currentByUnit,
-        stays,
-        now,
+        snapshot?.stays ?? [],
+        snapshot?.serverNow ?? 0,
       ),
-    [units, currentByUnit, stays, now],
+    [units, currentByUnit, snapshot],
   );
   const statusOf = (unitId: string): HousekeepingStatus =>
     stateByUnit.get(unitId)?.status ?? DEFAULT_STATUS;
@@ -188,20 +245,16 @@ export function HousekeepingPage() {
         status: newStatus,
         updated_by: user?.id ?? null,
       });
-      // Prepend so latestPerUnit picks it up first (newest-first order)
-      setTasks((prev) => [
-        {
-          ...created,
-          unit: { name: unit.name, room_type: unit.room_type, property_id: unit.property_id },
-          property: properties.find((p) => p.id === unit.property_id)
-            ? {
-                name: properties.find((p) => p.id === unit.property_id)!.name,
-                type: properties.find((p) => p.id === unit.property_id)!.type,
-              }
-            : null,
-        },
-        ...prev,
-      ]);
+      // The row the server returned, with the SERVER's time on it. Kept beside
+      // the snapshot so a re-read that was already on its way cannot undo it.
+      setMarksMadeHere((prev) =>
+        new Map(prev).set(unit.id, {
+          unit_id: unit.id,
+          status: created.status,
+          updated_at: created.updated_at,
+          updated_by: created.updated_by,
+        }),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Durum güncellenemedi');
     } finally {
@@ -285,6 +338,15 @@ export function HousekeepingPage() {
       {error && (
         <Card className="border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/40">
           <p className="text-sm text-red-700 dark:text-red-400">{error}</p>
+        </Card>
+      )}
+
+      {/* The list below is the last one that loaded; say so, and from when. */}
+      {refreshFailed && snapshot && (
+        <Card className="border-amber-300 bg-amber-50 dark:border-amber-800 dark:bg-amber-950/40">
+          <p className="text-sm text-amber-800 dark:text-amber-300" role="status">
+            Liste yenilenemedi — son güncelleme {istanbulClockFmt.format(new Date(snapshot.serverNow))}
+          </p>
         </Card>
       )}
 

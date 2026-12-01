@@ -1,5 +1,6 @@
 import type { ReservationStatus, StayType } from '@/types/database';
 import { stayEndsAt } from '@/lib/cleaningState';
+import { istanbulDateOf } from '@/lib/utils';
 
 /**
  * When a reservation may be "Tamamlandı".
@@ -8,19 +9,27 @@ import { stayEndsAt } from '@/lib/cleaningState';
  * stay does not block another booking on the same unit (the EXCLUDE constraint
  * skips completed stays — migration 066), is not charged by nightly auto-debit
  * (088 charges only 'active' stays), and never got its unit marked for cleaning.
- * Production had such stays, two ways; the two functions here close them
- * (owner decision, 2026-10-07). Both use stayEndsAt(), i.e. the very moment the
- * auto-complete job (075) flips a stay — so the form, "Uzat" and the job can
- * never disagree about whether a stay is over.
+ * Production had such stays, two ways (owner decision, 2026-10-07):
+ *
+ *   1. A new stay whose checkout is today was saved as "Tamamlandı" from 00:00.
+ *      defaultStatusForNewStay() closes that, in the form.
+ *   2. A "Tamamlandı" stay whose end was moved later ("Uzat", Düzenle, Geç
+ *      Çıkış) stayed "Tamamlandı". Since migration 146 the DATABASE closes
+ *      that: a trigger sets such a stay running again whatever the screen
+ *      sent. A screen decides from the row it loaded, and that row can be
+ *      stale — the rule protects double booking and auto-debit, so it cannot
+ *      live in a screen.
+ *
+ * What is left here for rule 2 is the screen's side of it:
+ *   - statusAfterEndMoved() — the PREVIEW the Uzat, Düzenle and Geç Çıkış
+ *     dialogs show. It mirrors the trigger; it does not decide anything.
+ *   - statusForEditSave() — what Düzenle may send.
+ *
+ * Everything uses stayEndsAt(), i.e. the very moment the auto-complete job
+ * (075) flips a stay — the same arithmetic the trigger uses — so the form, the
+ * previews, the trigger and the job can never disagree about whether a stay is
+ * over.
  */
-
-/** Istanbul is UTC+3 all year (no DST since 2016). */
-const ISTANBUL_OFFSET_MS = 3 * 3600_000;
-
-/** "YYYY-MM-DD" of an instant on the Istanbul calendar. */
-function istanbulDate(at: number): string {
-  return new Date(at + ISTANBUL_OFFSET_MS).toISOString().slice(0, 10);
-}
 
 /**
  * Default status for a NEW reservation, from its dates: a future stay is
@@ -47,7 +56,7 @@ export function defaultStatusForNewStay(
   stayType: StayType,
   now: Date,
 ): ReservationStatus {
-  const today = istanbulDate(now.getTime());
+  const today = istanbulDateOf(now);
   if (stayType === 'DAYUSE') {
     if (checkinStr > today) return 'upcoming';
     if (checkinStr < today) return 'completed';
@@ -69,51 +78,6 @@ export function defaultStatusForNewStay(
 }
 
 /**
- * The status a stay must take when "Uzat" / "Kısalt" moves its checkout to
- * `newStayEnd` — or null when the status must be left alone.
- *
- * Only one case changes anything: EXTENDING a 'completed' stay to a checkout
- * that is still ahead. The guest is staying on, so the stay is running again:
- * 'active' (or 'upcoming' in the odd case that it has not started yet — the
- * same split the form makes). Left completed, it would stay completed for good:
- * the job only completes 'active' / 'upcoming' stays.
- *
- * Everything else is deliberately untouched:
- *   - any other status — Uzat never revives a cancelled or pending stay;
- *   - an extension whose new checkout has already passed (correcting an old
- *     record) — the stay is still over;
- *   - Kısalt — a guest checked out early by hand keeps "Tamamlandı" while the
- *     record is shortened to the real date;
- *   - unreadable dates — never a reason to reopen a stay.
- *
- * Setting the status back makes the stay count for double-booking again, so the
- * database may refuse the extension when the unit has been booked by someone
- * else in the meantime. That refusal is the point.
- */
-export function statusAfterStayShift(
-  stay: {
-    status: ReservationStatus;
-    stay_start: string;
-    stay_type: StayType;
-    late_checkout_hours: number | null;
-  },
-  newStayEnd: string,
-  deltaDays: number,
-  now: number,
-): ReservationStatus | null {
-  if (deltaDays <= 0 || stay.status !== 'completed') return null;
-
-  const endsAt = stayEndsAt({
-    stay_end: newStayEnd,
-    stay_type: stay.stay_type,
-    late_checkout_hours: stay.late_checkout_hours,
-  });
-  if (Number.isNaN(endsAt) || endsAt <= now) return null;
-
-  return runningStatus(stay.stay_start, now);
-}
-
-/**
  * The status of a stay that is running (or about to): 'upcoming' when its
  * check-in falls on a later Istanbul day, else 'active' — the same split
  * defaultStatusForNewStay makes. Null when the check-in cannot be read.
@@ -121,27 +85,39 @@ export function statusAfterStayShift(
 function runningStatus(stayStart: string, now: number): ReservationStatus | null {
   const startsAt = Date.parse(stayStart);
   if (Number.isNaN(startsAt)) return null;
-  return istanbulDate(startsAt) > istanbulDate(now) ? 'upcoming' : 'active';
+  return istanbulDateOf(startsAt) > istanbulDateOf(now) ? 'upcoming' : 'active';
 }
 
 /**
- * The shared rule behind the other two ways a stay's end can move — changing
- * the dates in Düzenle, and Geç Çıkış: a 'completed' stay whose end is moved
- * LATER, to a moment still ahead, is running again. Returns the status it must
- * take, or null when the status must be left alone.
+ * The one rule for every way a stay's end can move — "Uzat" / "Kısalt",
+ * changing the dates in Düzenle, and Geç Çıkış: a 'completed' stay whose end is
+ * moved LATER, to a moment still ahead, is running again. Returns the status it
+ * will take, or null when the status is left alone.
+ *
+ * This is the PREVIEW a dialog shows before saving. The database applies the
+ * same rule itself (trigger reservations_status_bookkeeping, migration 146) to
+ * the row as it really is, so a screen holding a stale row cannot get it wrong.
+ * Uzat and Geç Çıkış therefore send no status at all.
  *
  * `before` is the stay as it was, `after` as the change will save it; the end
  * moment of each comes from stayEndsAt(), so stay_end, the stay type and the
- * Geç Çıkış hours all count.
+ * Geç Çıkış hours all count. For Uzat / Kısalt that is
+ * statusAfterEndMoved(r, { ...r, stay_end: newEnd }, at).
  *
  * "Moved later" is the heart of it. A completed stay whose end is merely still
  * ahead is NOT reopened: that is the guest checked out early by hand, and
  * editing its note or tutar — or re-saving it untouched — must leave it
  * "Tamamlandı". Only an actual extension says the guest is staying on.
  *
- * Also left alone, as with Uzat: any other status; an end moved earlier; an
+ * Also left alone: any other status (nothing here revives a cancelled or a
+ * pending stay); an end moved earlier (Kısalt — a guest checked out early by
+ * hand keeps "Tamamlandı" while the record is shortened to the real date); an
  * extension to a moment already past (correcting an old record); unreadable
  * dates.
+ *
+ * A reopened stay counts for double-booking again, so the database may refuse
+ * the change when the unit has been booked by someone else in the meantime.
+ * That refusal is the point.
  */
 export function statusAfterEndMoved(
   before: {
@@ -167,4 +143,66 @@ export function statusAfterEndMoved(
   if (endsAt <= now) return null; // extended, but still over
 
   return runningStatus(after.stay_start, now);
+}
+
+/** What statusForEditSave() answers. */
+export type EditStatusDecision =
+  | {
+      ok: true;
+      /** The status to put in the UPDATE — undefined means: send none. */
+      status: ReservationStatus | undefined;
+    }
+  | { ok: false; message: string };
+
+/**
+ * What the edit form (Düzenle) may send as the stay's status.
+ *
+ * `loaded` is the stay as the form loaded it, `form` as the form will save it.
+ *
+ * 1. The status is sent ONLY when the operator changed it. The form used to
+ *    send its Durum field on every save; a form opened before the job completed
+ *    the stay then wrote "Aktif" back over "Tamamlandı" while the operator had
+ *    only edited a note. When nothing is sent the database keeps what it has —
+ *    and reopens the stay itself when the end was moved later (146).
+ *
+ * 2. "Tamamlandı" together with a checkout moved LATER that is still ahead is
+ *    refused, with a sentence that says what to do. The two contradict each
+ *    other: the guest is staying on, or the stay is over. The database would
+ *    settle it by reopening the stay — against what the operator just chose —
+ *    so the form says so before saving instead. This is decided from the
+ *    form's own values, whatever status it loaded, so a stale form is covered.
+ *
+ * Not refused, on purpose: "Tamamlandı" with the dates untouched or the end
+ * moved EARLIER (the guest who left early), and an old record extended to a
+ * date already past. Unreadable dates are the form's validation to refuse, not
+ * this function's — it never blocks a save on a guess.
+ */
+export function statusForEditSave(
+  loaded: {
+    status: ReservationStatus;
+    stay_end: string;
+    stay_type: StayType;
+    late_checkout_hours: number | null;
+  },
+  form: {
+    status: ReservationStatus;
+    stay_end: string;
+    stay_type: StayType;
+    late_checkout_hours: number | null;
+  },
+  now: number,
+): EditStatusDecision {
+  if (form.status === 'completed') {
+    const endedAt = stayEndsAt(loaded);
+    const endsAt = stayEndsAt(form);
+    if (!Number.isNaN(endedAt) && !Number.isNaN(endsAt) && endsAt > endedAt && endsAt > now) {
+      return {
+        ok: false,
+        message:
+          'Çıkış ileri alındı ve konaklama henüz bitmedi; bu yüzden durum "Tamamlandı" olarak kaydedilemez. ' +
+          'Durumu "Aktif" bırakıp kaydedin; misafir çıktığında "Tamamlandı" yapın.',
+      };
+    }
+  }
+  return { ok: true, status: form.status === loaded.status ? undefined : form.status };
 }

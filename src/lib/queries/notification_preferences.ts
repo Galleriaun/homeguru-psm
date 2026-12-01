@@ -1,4 +1,13 @@
 import { supabase } from '@/lib/supabase';
+import { getCurrentSubscription } from '@/lib/push';
+import {
+  deviceStore,
+  normalizeMutes,
+  readLocalMutes,
+  writeLocalMutes,
+  type DeviceMutesIO,
+  type KeyValueStore,
+} from '@/lib/deviceMutes';
 import type { Role } from '@/types/database';
 
 /**
@@ -81,9 +90,14 @@ export function eventsForRole(role: Role | undefined): NotificationEventType[] {
 }
 
 /**
- * Load this user's per-event preferences. Returns a fully-populated map: any
- * event type without an explicit row defaults to enabled=true (matches the
- * Edge Function's filter logic in send-push).
+ * Load this ACCOUNT's per-event switches (notification_preferences, 052).
+ * Returns a fully-populated map: any event type without an explicit row
+ * defaults to enabled=true (matches the Edge Function's logic in send-push).
+ *
+ * Since migration 148 the switches on screen belong to the device, and nothing
+ * in the app writes this table any more. It is still read for two reasons: it
+ * is what a device starts from the first time, and it is what a device that
+ * has not opened this version yet keeps following.
  */
 export async function listNotificationPreferences(): Promise<
   Record<NotificationEventType, boolean>
@@ -112,21 +126,44 @@ export async function listNotificationPreferences(): Promise<
 }
 
 /**
- * Upsert this user's preference for a single event. The composite PK
- * (user_id, event_type) is what onConflict drives; user_id is derived from
- * the authenticated session so the RLS WITH CHECK on insert/update passes.
+ * The real reads and writes behind loadDeviceMutes() / saveDeviceMutes() in
+ * src/lib/deviceMutes.ts, for the signed-in user on this browser.
+ *
+ * The device's row is found by this browser's push endpoint. RLS is own-rows
+ * (050), so a row another user left under the same endpoint is simply not
+ * there: it is neither read nor written.
  */
-export async function setNotificationPreference(
-  event_type: NotificationEventType,
-  enabled: boolean,
-): Promise<void> {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) throw new Error('Oturum bulunamadı.');
-  const { error } = await supabase
-    .from('notification_preferences')
-    .upsert(
-      { user_id: user.id, event_type, enabled, updated_at: new Date().toISOString() },
-      { onConflict: 'user_id,event_type' },
-    );
-  if (error) throw new Error(error.message);
+export function deviceMutesIO(
+  userId: string,
+  store: KeyValueStore | null = deviceStore(),
+): DeviceMutesIO {
+  return {
+    endpoint: async () => (await getCurrentSubscription())?.endpoint ?? null,
+    loadRow: async (endpoint) => {
+      const { data, error } = await supabase
+        .from('push_subscriptions')
+        .select('muted_events')
+        .eq('endpoint', endpoint)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      return data ? { mutes: normalizeMutes(data.muted_events) } : null;
+    },
+    saveRow: async (endpoint, mutes) => {
+      const { data, error } = await supabase
+        .from('push_subscriptions')
+        .update({ muted_events: mutes })
+        .eq('endpoint', endpoint)
+        .select('id');
+      if (error) throw new Error(error.message);
+      return (data?.length ?? 0) > 0;
+    },
+    accountOff: async () => {
+      const account = await listNotificationPreferences();
+      return NOTIFICATION_EVENT_TYPES.filter((event) => !account[event]);
+    },
+    readLocal: () => readLocalMutes(store, userId),
+    writeLocal: (mutes) => {
+      writeLocalMutes(store, userId, mutes);
+    },
+  };
 }

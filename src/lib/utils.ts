@@ -39,6 +39,24 @@ const istanbulDayFmt = new Intl.DateTimeFormat('en-GB', {
   day: '2-digit',
 });
 
+/** Istanbul is UTC+3 all year (no DST since 2016). */
+const ISTANBUL_OFFSET_MS = 3 * 60 * 60 * 1000;
+
+/**
+ * The Europe/Istanbul calendar date ('YYYY-MM-DD') of an instant — a stored
+ * UTC timestamp (ISO string), epoch milliseconds, or a Date.
+ *
+ * Reservations carry an Istanbul-local check-in TIME, so a stay booked between
+ * 00:00 and 02:59 lands on the PREVIOUS UTC day; slicing the raw UTC string
+ * would put it one day early. Shifting +3 h first gives the true Istanbul day.
+ *
+ * Throws (RangeError) when the instant cannot be read, as each copy this
+ * replaces did. A caller that may hold a bad value checks it first.
+ */
+export function istanbulDateOf(at: string | number | Date): string {
+  return new Date(new Date(at).getTime() + ISTANBUL_OFFSET_MS).toISOString().slice(0, 10);
+}
+
 /** Today's calendar date in Europe/Istanbul as 'YYYY-MM-DD'. */
 export function istanbulToday(): string {
   // formatToParts gives locale-stable named parts regardless of join order.

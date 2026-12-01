@@ -22,6 +22,7 @@ export function ProfilePage() {
   const [successAt, setSuccessAt] = useState<number | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
 
   // Seed the input once the profile arrives.
   useEffect(() => {
@@ -61,7 +62,15 @@ export function ProfilePage() {
 
   const handleSignOut = async () => {
     setSigningOut(true);
-    await signOut();
+    setSignOutError(null);
+    try {
+      await signOut();
+    } catch (err) {
+      // Still logged in: keep the dialog open and say why.
+      setSignOutError(err instanceof Error ? err.message : 'Çıkış yapılamadı.');
+      setSigningOut(false);
+      return;
+    }
     navigate('/login', { replace: true });
   };
 
@@ -168,7 +177,10 @@ export function ProfilePage() {
       <div className="pt-2">
         <button
           type="button"
-          onClick={() => setConfirmSignOut(true)}
+          onClick={() => {
+            setSignOutError(null);
+            setConfirmSignOut(true);
+          }}
           className="w-full py-2 text-sm font-medium text-red-600 hover:underline dark:text-red-400"
         >
           Çıkış Yap
@@ -178,11 +190,12 @@ export function ProfilePage() {
       <ConfirmDialog
         open={confirmSignOut}
         title="Çıkış yapılsın mı?"
-        description="Oturumunuz kapatılacak ve giriş ekranına yönlendirileceksiniz."
+        description="Yalnızca bu cihazdaki oturumunuz kapatılır; diğer cihazlarınızda oturumunuz açık kalır. Bu cihaza artık bildirim gönderilmez."
         confirmLabel="Çıkış Yap"
         cancelLabel="Vazgeç"
         destructive
         loading={signingOut}
+        error={signOutError}
         onConfirm={handleSignOut}
         onCancel={() => setConfirmSignOut(false)}
       />

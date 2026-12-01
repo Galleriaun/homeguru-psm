@@ -1,4 +1,5 @@
 import { supabase } from '@/lib/supabase';
+import { deviceStore, readLocalMutes, withDeviceMutes } from '@/lib/deviceMutes';
 
 /**
  * Web Push subscription helpers — Phase 1 of the notification system.
@@ -134,17 +135,25 @@ export async function subscribeToPush(): Promise<void> {
 
   // Upsert by endpoint: if this browser already had a row, refresh it; if
   // not, insert. ON CONFLICT on the UNIQUE(endpoint) index handles both.
+  //
+  // The device's own Bildirim Ayarları switches travel with the subscription
+  // (migration 148): after a logout, or when the browser dropped the old
+  // subscription, the new row starts with the list this device already had.
+  // A device that has no list yet sends none, and an existing row keeps its own.
   const { error } = await supabase
     .from('push_subscriptions')
     .upsert(
-      {
-        user_id: user.id,
-        endpoint,
-        p256dh,
-        auth,
-        user_agent: navigator.userAgent.slice(0, 500),
-        last_seen_at: new Date().toISOString(),
-      },
+      withDeviceMutes(
+        {
+          user_id: user.id,
+          endpoint,
+          p256dh,
+          auth,
+          user_agent: navigator.userAgent.slice(0, 500),
+          last_seen_at: new Date().toISOString(),
+        },
+        readLocalMutes(deviceStore(), user.id),
+      ),
       { onConflict: 'endpoint' },
     );
   if (error) {

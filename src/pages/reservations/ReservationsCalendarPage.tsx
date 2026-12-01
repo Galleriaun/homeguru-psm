@@ -36,10 +36,10 @@ import { DateNoteModal } from './DateNoteModal';
 import { NightlyPriceModal } from './NightlyPriceModal';
 import { MoveReservationModal } from './MoveReservationModal';
 import { DayUseMonthCalendar } from './DayUseMonthCalendar';
-import { cn, formatDate, formatRoomType, formatTRY, istanbulToday } from '@/lib/utils';
+import { cn, formatDate, formatRoomType, formatTRY, istanbulDateOf, istanbulToday } from '@/lib/utils';
 import { loadReservationsWithPayments } from '@/lib/queries/payments';
 import { PAYMENT_LINE, PAYMENT_META, paymentState } from '@/lib/paymentStatus';
-import { statusAfterStayShift } from '@/lib/reservationStatus';
+import { statusAfterEndMoved } from '@/lib/reservationStatus';
 import type { ReservationStatus, StayType } from '@/types/database';
 
 // The timeline is ONE freely-scrollable range — no Önceki/Sonraki paging. It
@@ -96,15 +96,10 @@ function dayIndex(fromStr: string, toStr: string): number {
   const b = new Date(toStr + 'T00:00:00Z').getTime();
   return Math.round((b - a) / DAY_MS);
 }
-// A stored UTC timestamp → its Europe/Istanbul calendar date ("YYYY-MM-DD").
-// Reservations carry an Istanbul-local check-in TIME (defaults to creation
-// time), so a stay booked between 00:00–02:59 lands on the PREVIOUS UTC day.
-// Slicing the raw UTC ISO therefore placed the bar one column too early — a
-// 1-night stay looked like 2. Shifting +3h first yields the true Istanbul day.
-// Istanbul is fixed UTC+3, no DST (see CLAUDE.md).
-function istanbulDateOf(iso: string): string {
-  return new Date(new Date(iso).getTime() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
-}
+// istanbulDateOf() — a stored UTC timestamp → its Europe/Istanbul calendar date
+// — comes from @/lib/utils. It matters here because a stay booked between
+// 00:00–02:59 lands on the PREVIOUS UTC day: slicing the raw UTC ISO placed the
+// bar one column too early, so a 1-night stay looked like 2.
 // Istanbul wall-clock "HH:MM" from a stored UTC timestamp (fixed +3h). Used to
 // label güniçi (day-use) bars, which carry a meaningful giriş/çıkış time.
 function istanbulClock(iso: string): string {
@@ -161,11 +156,13 @@ function roundKurus(value: number): number {
  * total of 0 has no per-night share; either way that beats writing NaN or
  * Infinity into a money column.
  *
- * `newStatus` is the status the stay must take with its new checkout, or null
+ * `newStatus` is the status the stay will take with its new checkout, or null
  * when the status stays as it is. Only one case sets it: Uzat on a "Tamamlandı"
  * stay whose new checkout is still ahead — the guest is staying on, so the stay
- * becomes "Aktif" again (see statusAfterStayShift). `at` is the moment the
- * dialog was opened, so the preview and the write decide from the same clock.
+ * becomes "Aktif" again (see statusAfterEndMoved). It is a PREVIEW for the
+ * dialog only: the write sends no status, the database applies the rule itself
+ * (migration 146) to the row as it really is. `at` is the moment the dialog was
+ * opened.
  */
 function shiftPreview(
   r: {
@@ -180,7 +177,7 @@ function shiftPreview(
   at: number,
 ) {
   const newEnd = new Date(new Date(r.stay_end).getTime() + deltaDays * DAY_MS).toISOString();
-  const newStatus = statusAfterStayShift(r, newEnd, deltaDays, at);
+  const newStatus = statusAfterEndMoved(r, { ...r, stay_end: newEnd }, at);
   const nights = stayNights(r.stay_start, r.stay_end);
   const total = Number(r.total_amount);
   const canReprice = nights > 0 && Number.isFinite(total) && total > 0;
@@ -645,15 +642,19 @@ export function ReservationsCalendarPage() {
    * turns it back.
    */
   const applyStayShift = async (r: ReservationWithRefs, deltaDays: number, at: number) => {
-    const { newEnd, newTotal, newStatus } = shiftPreview(r, deltaDays, at);
-    const patch: { stay_end: string; total_amount?: number; status?: ReservationStatus } = {
+    const { newEnd, newTotal } = shiftPreview(r, deltaDays, at);
+    // ⚠ No `status` in this patch, and the type has no key for one — on purpose.
+    // `r` is the Takvim's cached row: opened before the 11:02 auto-complete and
+    // used after it, it still says "Aktif", and a status decided from it left
+    // the stay "Tamamlandı" with the guest inside. The database decides from
+    // the row as it really is (trigger reservations_status_bookkeeping, 146):
+    // a completed stay whose end moves later, to a moment still ahead, is set
+    // running again in this same UPDATE. It then counts for double-booking
+    // again, so the database refuses the extension if the unit is taken.
+    const patch: { stay_end: string; total_amount?: number } = {
       stay_end: newEnd,
     };
     if (newTotal !== null) patch.total_amount = newTotal;
-    // One UPDATE: the date, the tutar and the status change together or not at
-    // all. With the status back to active the stay counts for double-booking
-    // again, so the database refuses the extension if the unit is taken.
-    if (newStatus !== null) patch.status = newStatus;
     await updateReservation(r.id, patch);
     setReservationVersion((v) => v + 1);
   };
@@ -1241,7 +1242,7 @@ export function ReservationsCalendarPage() {
                                   // while the tahsilat data is absent (an empty
                                   // paidMap reads as "nobody paid" — see the load).
                                   const payState = paidLoaded
-                                    ? paymentState(paidMap.get(r.id) ?? 0, Number(r.total_amount))
+                                    ? paymentState(paidMap.get(r.id) ?? 0, r.total_amount)
                                     : null;
                                   return (
                                     <button

@@ -33,7 +33,21 @@ export function createHarness(name) {
     process.exit(fail ? 1 : 0);
   };
 
-  return { ok, eq, rejects, done };
+  /**
+   * done() for a fixture that has pushed several requests through fetch with a
+   * signed-in client. On Windows process.exit() aborts (exit 127, after every
+   * check has passed) while fetch's sockets are still closing, so this sets the
+   * exit code and lets the event loop empty by itself. The timer is unref'd: it
+   * cannot keep the process alive, it only ends one that something else holds
+   * open. Close your server (and its connections) before calling it.
+   */
+  const doneWhenIdle = () => {
+    console.log(`${name}: ${pass} passed, ${fail} failed`);
+    process.exitCode = fail ? 1 : 0;
+    setTimeout(() => process.exit(process.exitCode), 5000).unref();
+  };
+
+  return { ok, eq, rejects, done, doneWhenIdle };
 }
 
 /** Deterministic UUID-shaped id that sorts by `n`. */

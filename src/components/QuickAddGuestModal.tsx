@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { createGuest, type GuestInput, type GuestSummary } from '@/lib/queries/guests';
+import {
+  createGuest,
+  DuplicateGuestError,
+  findGuestByIdentity,
+  type GuestIdentityMatch,
+  type GuestInput,
+  type GuestSummary,
+} from '@/lib/queries/guests';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
@@ -8,9 +15,22 @@ import { maskPhoneInput, phoneForSave } from '@/lib/utils';
 interface Props {
   onClose: () => void;
   onCreated: (guest: GuestSummary) => void;
+  /**
+   * The TC kimlik / passport just typed already belongs to a guest, and the
+   * operator chose that guest ("Bu misafiri seç"). Resolves once the guest is
+   * selected (the parent then closes this dialog); rejects with a readable
+   * message when it could not be.
+   */
+  onPickExisting: (guest: GuestIdentityMatch) => Promise<void>;
 }
 
-export function QuickAddGuestModal({ onClose, onCreated }: Props) {
+const MATCHED_LABEL: Record<string, string> = {
+  tc: 'TC kimlik',
+  passport: 'Pasaport',
+  'tc+passport': 'TC kimlik + pasaport',
+};
+
+export function QuickAddGuestModal({ onClose, onCreated, onPickExisting }: Props) {
   const [fullName, setFullName] = useState('');
   const [tcKimlik, setTcKimlik] = useState('');
   const [passport, setPassport] = useState('');
@@ -20,6 +40,13 @@ export function QuickAddGuestModal({ onClose, onCreated }: Props) {
   const [nationality, setNationality] = useState('Türkiye');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * The guest(s) that already hold the number, after a duplicate refusal.
+   * The refusal itself names nobody (migration 147); these come from the
+   * audited lookup.
+   */
+  const [existing, setExisting] = useState<GuestIdentityMatch[]>([]);
+  const [pickingId, setPickingId] = useState<string | null>(null);
 
   const firstInputRef = useRef<HTMLInputElement>(null);
 
@@ -32,9 +59,21 @@ export function QuickAddGuestModal({ onClose, onCreated }: Props) {
     return () => document.removeEventListener('keydown', handle);
   }, [onClose]);
 
+  const handlePick = async (guest: GuestIdentityMatch) => {
+    setPickingId(guest.id);
+    setError(null);
+    try {
+      await onPickExisting(guest); // the parent closes this dialog on success
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Misafir seçilemedi');
+      setPickingId(null);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setExisting([]);
 
     if (!fullName.trim()) {
       setError('Ad Soyad zorunludur.');
@@ -76,6 +115,18 @@ export function QuickAddGuestModal({ onClose, onCreated }: Props) {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Kaydedilemedi');
       setSaving(false);
+      // The number is already on file. Ask who holds it — an audited lookup —
+      // and offer that guest instead of a dead end. If the lookup itself fails
+      // the refusal above still says what to do.
+      if (err instanceof DuplicateGuestError) {
+        try {
+          setExisting(
+            await findGuestByIdentity({ tc_kimlik: cleanTc || null, passport: passport.trim() || null }),
+          );
+        } catch {
+          setExisting([]);
+        }
+      }
     }
   };
 
@@ -186,11 +237,46 @@ export function QuickAddGuestModal({ onClose, onCreated }: Props) {
             </p>
           )}
 
+          {existing.length > 0 && (
+            <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 dark:border-amber-800 dark:bg-amber-950/40">
+              <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+                {existing.length === 1
+                  ? 'Bu numara şu misafire kayıtlı:'
+                  : 'Bu numara birden fazla misafir kaydında var:'}
+              </p>
+              <ul className="mt-2 space-y-2">
+                {existing.map((g) => (
+                  <li key={g.id} className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-stone-900 dark:text-stone-100">
+                        {g.full_name}
+                      </p>
+                      <p className="text-xs text-stone-600 dark:text-stone-300">
+                        {[MATCHED_LABEL[g.matched], g.phone].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="shrink-0"
+                      loading={pickingId === g.id}
+                      disabled={saving || pickingId !== null}
+                      onClick={() => handlePick(g)}
+                    >
+                      Bu misafiri seç
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-1">
             <Button type="button" variant="secondary" onClick={onClose} disabled={saving}>
               İptal
             </Button>
-            <Button type="submit" loading={saving}>
+            <Button type="submit" loading={saving} disabled={pickingId !== null}>
               Oluştur
             </Button>
           </div>

@@ -10,7 +10,9 @@ const src = (path) => import(new URL(`../src/lib/queries/${path}`, import.meta.u
 const { listReservations, listReservationsInRange, listActiveReservations } = await src('reservations.ts');
 const { loadReservationsWithPayments, listPendingPaymentsForReservation } = await src('payments.ts');
 const { listLedgerForReservation } = await src('ledger.ts');
-const { listStaysForCleaning, CLEANING_LOOKBACK_DAYS } = await src('housekeeping.ts');
+const { loadCleaningSnapshot, CLEANING_LOOKBACK_DAYS } = await src('housekeeping.ts');
+const { loadDashboardCounts } = await src('dashboard.ts');
+const { cleaningStateByUnit } = await import(new URL('../src/lib/cleaningState.ts', import.meta.url).href);
 const { listPricesInRange } = await src('property_nightly_prices.ts');
 const { listBlocksInRange } = await src('property_blocks.ts');
 const { listNotesInRange } = await src('property_date_notes.ts');
@@ -179,12 +181,20 @@ function reservations(n) {
 
   // An unreadable amount must reject rather than poison a sum with NaN
   // (NaN compares false to everything: the stay would read as fully paid).
-  db.reset();
-  db.tables.payment_collections = [
-    { id: id(1), reservation_id: id(5000), amount: 100, status: 'CONFIRMED' },
-    { id: id(2), reservation_id: id(5000), amount: 'abc', status: 'CONFIRMED' },
-  ];
-  await rejects(() => loadReservationsWithPayments(), 'loadReservationsWithPayments: an unreadable amount rejects', /tutar/);
+  // null and '' count as unreadable: Number() turns both into 0, which would
+  // silently understate what a guest has paid.
+  for (const bad of ['abc', null, '']) {
+    db.reset();
+    db.tables.payment_collections = [
+      { id: id(1), reservation_id: id(5000), amount: 100, status: 'CONFIRMED' },
+      { id: id(2), reservation_id: id(5000), amount: bad, status: 'CONFIRMED' },
+    ];
+    await rejects(
+      () => loadReservationsWithPayments(),
+      `loadReservationsWithPayments: an unreadable amount (${String(bad)}) rejects`,
+      /tutar/,
+    );
+  }
 
   // Rows without a reservation are skipped, as before.
   db.reset();
@@ -393,65 +403,302 @@ function reservations(n) {
   }
 }
 
-// ───── listStaysForCleaning ─────
-// The Temizlik screen decides "Kirli" from when a stay ENDED, so it needs the
-// stays that ended recently (and the ones about to end, so an open screen can
-// flip at 11:00 without a reload). A row dropped by the server cap would be a
-// room that is never shown as Kirli.
+// ───── loadCleaningSnapshot ─────
+// The Temizlik screen and the Panel tile decide "Kirli" from the latest mark of
+// each unit and from when stays ENDED — and "ended" is judged by the server's
+// clock, not the device's. cleaning_snapshot() (migration 146) hands over all
+// three in ONE value, so the server's row cap cannot cut it.
+const SNAPSHOT_NOW = '2026-10-07T06:00:00.123456+00:00';
+const snapshotFixture = () => ({
+  server_now: SNAPSHOT_NOW,
+  marks: [
+    { unit_id: id(101), status: 'CLEAN', updated_at: '2026-10-06T12:15:00+00:00', updated_by: id(900) },
+    { unit_id: id(102), status: 'DIRTY', updated_at: '2026-10-07T05:02:00+00:00', updated_by: null },
+    { unit_id: id(103), status: 'CLEAN', updated_at: '2026-10-05T09:00:00+00:00', updated_by: id(901) },
+  ],
+  stays: [
+    // 101: checkout today 11:00 Istanbul (08:00 UTC) — still ahead at 06:00 UTC
+    { unit_id: id(101), stay_end: '2026-10-07T00:00:00+00:00', stay_type: 'OVERNIGHT', late_checkout_hours: 0, status: 'active', completed_at: null },
+    // 102: booked until the 9th, completed by hand at 05:02 (the Kirli mark above)
+    { unit_id: id(102), stay_end: '2026-10-09T00:00:00+00:00', stay_type: 'OVERNIGHT', late_checkout_hours: 2, status: 'completed', completed_at: '2026-10-07T05:02:00+00:00' },
+    // 103: ended yesterday, after its last cleaning
+    { unit_id: id(103), stay_end: '2026-10-06T00:00:00+00:00', stay_type: 'OVERNIGHT', late_checkout_hours: 0, status: 'completed', completed_at: '2026-10-06T08:02:00+00:00' },
+    // a stay whose birim was deleted
+    { unit_id: null, stay_end: '2026-10-06T00:00:00+00:00', stay_type: 'OVERNIGHT', late_checkout_hours: 0, status: 'completed', completed_at: null },
+  ],
+});
 {
-  const now = new Date('2026-10-07T06:00:00Z');
-  // One stay end every 2 hours, from two days ahead back to ~108 days ago.
-  const stays = Array.from({ length: 1300 }, (_, i) => ({
-    id: id(((i * 7919) % 1300) + 1),
-    unit_id: id(100 + (i % 24)),
-    stay_end: iso(now.getTime() + 2 * DAY - i * 2 * 3600000),
-    stay_type: i % 5 === 0 ? 'DAYUSE' : 'OVERNIGHT',
-    late_checkout_hours: i % 4,
-    status: i % 9 === 0 ? 'cancelled' : 'completed',
-  }));
-  const from = now.getTime() - CLEANING_LOOKBACK_DAYS * DAY;
-  const to = now.getTime() + DAY;
-  const expected = stays.filter((s) => Date.parse(s.stay_end) >= from && Date.parse(s.stay_end) < to);
+  db.reset();
+  db.rpcs.cleaning_snapshot = snapshotFixture;
+  const snap = await loadCleaningSnapshot();
+
+  eq(db.requests.length, 1, 'loadCleaningSnapshot: ONE request');
+  eq(db.requests[0].rpc, 'cleaning_snapshot', 'loadCleaningSnapshot: calls cleaning_snapshot');
+  eq(db.requests[0].args.p_lookback_days, CLEANING_LOOKBACK_DAYS, 'loadCleaningSnapshot: asks for the lookback the rule documents');
+  ok(CLEANING_LOOKBACK_DAYS >= 30, 'loadCleaningSnapshot: looks back at least a month');
+
+  eq(snap.serverNow, Date.parse(SNAPSHOT_NOW), 'loadCleaningSnapshot: the server clock, as epoch milliseconds');
+  ok(snap.marks instanceof Map, 'loadCleaningSnapshot: marks keyed by unit');
+  eq(snap.marks.size, 3, 'loadCleaningSnapshot: one mark per unit');
+  eq(snap.marks.get(id(101)).status, 'CLEAN', 'loadCleaningSnapshot: mark status');
+  eq(snap.marks.get(id(101)).updated_at, '2026-10-06T12:15:00+00:00', 'loadCleaningSnapshot: mark time');
+  eq(snap.marks.get(id(101)).updated_by, id(900), 'loadCleaningSnapshot: who marked it (for "Son Değiştiren")');
+  eq(snap.marks.get(id(102)).updated_by, null, 'loadCleaningSnapshot: a mark written by the system has no author');
+  eq(snap.stays.length, 4, 'loadCleaningSnapshot: every stay, the unit-less one included (the rule skips it)');
+  eq(snap.stays[1].completed_at, '2026-10-07T05:02:00+00:00', 'loadCleaningSnapshot: completed_at travels with the stay');
+  eq(snap.stays[0].completed_at, null, 'loadCleaningSnapshot: a running stay has none');
+
+  // What comes back feeds the rule as it is, at the SERVER's time.
+  const states = cleaningStateByUnit([id(101), id(102), id(103), id(104)], snap.marks, snap.stays, snap.serverNow);
+  eq(states.get(id(101)).status, 'CLEAN', 'snapshot → rule: checkout still ahead by the server clock → Temiz');
+  eq(states.get(id(102)).status, 'DIRTY', 'snapshot → rule: early checkout → Kirli');
+  eq(states.get(id(103)).status, 'DIRTY', 'snapshot → rule: stay ended after the last cleaning → Kirli');
+  eq(states.get(id(104)).status, 'DIRTY', 'snapshot → rule: a unit nobody marked → the default');
 
   db.reset();
-  db.tables.reservations = stays;
-  db.maxRows = 1000;
-  const rows = await listStaysForCleaning(now);
-  ok(expected.length > 1000, 'listStaysForCleaning: the fixture really exceeds the 1000-row cap');
-  eq(rows.length, expected.length, 'listStaysForCleaning: every stay in the window, through a 1000 cap');
-  eq(new Set(rows.map((r) => r.id)).size, expected.length, 'listStaysForCleaning: no duplicates');
-  ok(
-    rows.every((r) => Date.parse(r.stay_end) >= from && Date.parse(r.stay_end) < to),
-    'listStaysForCleaning: nothing outside [now − lookback, now + 1 day)',
-  );
-  ok(rows.some((r) => Date.parse(r.stay_end) > now.getTime()), 'listStaysForCleaning: stays ending within the next day are included');
-  ok(!rows.some((r) => Date.parse(r.stay_end) >= to), 'listStaysForCleaning: stays ending later than that are not');
-  ok(allPaged(), 'listStaysForCleaning: every request is counted, id-ordered and limited');
-  const request = db.requests[0];
-  eq(request.table, 'reservations', 'listStaysForCleaning: reads reservations');
-  for (const column of ['id', 'unit_id', 'stay_end', 'stay_type', 'late_checkout_hours', 'status']) {
-    ok(request.columns.split(',').map((c) => c.trim()).includes(column), `listStaysForCleaning: selects ${column}`);
+  db.rpcs.cleaning_snapshot = () => ({ server_now: SNAPSHOT_NOW, marks: [], stays: [] });
+  const empty = await loadCleaningSnapshot();
+  eq(empty.marks.size, 0, 'loadCleaningSnapshot: no marks → empty map');
+  eq(empty.stays.length, 0, 'loadCleaningSnapshot: no stays → []');
+
+  // A failed call rejects — a list that silently reads "Temiz" is the worst outcome.
+  db.reset();
+  db.rpcs.cleaning_snapshot = snapshotFixture;
+  db.beforeRequest = () => ({ error: { message: 'network', code: 'X' } });
+  await rejects(() => loadCleaningSnapshot(), 'loadCleaningSnapshot: a failed call rejects', /network/);
+
+  // The function is missing (the app deployed before migration 146).
+  db.reset();
+  db.rpcs.cleaning_snapshot = snapshotFixture;
+  db.beforeRequest = () => ({
+    error: { message: 'Could not find the function public.cleaning_snapshot(p_lookback_days) in the schema cache', code: 'PGRST202' },
+  });
+  await rejects(() => loadCleaningSnapshot(), 'loadCleaningSnapshot: a missing function rejects with its code', /PGRST202/);
+
+  // Anything that is not the agreed shape rejects rather than become a part of a list.
+  const good = snapshotFixture();
+  const shapes = [
+    ['null', null],
+    ['a string', 'x'],
+    ['an array', []],
+    ['an empty object', {}],
+    ['no server clock', { marks: [], stays: [] }],
+    ['an unreadable server clock', { ...good, server_now: 'nonsense' }],
+    ['marks not a list', { ...good, marks: null }],
+    ['stays not a list', { ...good, stays: 'x' }],
+    ['a mark without a unit', { ...good, marks: [{ unit_id: null, status: 'CLEAN', updated_at: SNAPSHOT_NOW, updated_by: null }] }],
+    ['a mark with an unknown status', { ...good, marks: [{ unit_id: id(101), status: 'SPOTLESS', updated_at: SNAPSHOT_NOW, updated_by: null }] }],
+    ['a mark that is not an object', { ...good, marks: ['x'] }],
+    ['a stay that is not an object', { ...good, stays: [null] }],
+    ['a stay with an unknown stay type', { ...good, stays: [{ ...good.stays[0], stay_type: 7 }] }],
+  ];
+  for (const [label, value] of shapes) {
+    db.reset();
+    db.rpcs.cleaning_snapshot = () => value;
+    await rejects(() => loadCleaningSnapshot(), `loadCleaningSnapshot: ${label} rejects`, /Temizlik verisi/);
   }
-  ok(!/guest|total_amount|deposit|note/.test(request.columns), 'listStaysForCleaning: no guest or money columns — cleaning staff load this');
+
+  // The old loaders are gone: nothing can go back to downloading the whole
+  // cleaning history, or to two requests that the row cap could cut.
+  const hk = await src('housekeeping.ts');
+  for (const name of ['listAllTasks', 'listStaysForCleaning', 'latestPerUnit']) {
+    eq(typeof hk[name], 'undefined', `housekeeping.ts no longer exports ${name}`);
+  }
+}
+
+// ───── loadDashboardCounts ─────
+// A count that could not be loaded is NOT zero. The Panel used to show 0 for
+// it — "0 Kirli Daire" while the list had simply failed to load.
+{
+  const { istanbulToday } = await import(new URL('../src/lib/utils.ts', import.meta.url).href);
+  const today = istanbulToday();
+  const todayAt = (hhmm) => `${today}T${hhmm}:00Z`;
+  const far = '2020-01-01T00:00:00Z';
+
+  const setup = () => {
+    db.reset();
+    db.tables.reservations = [
+      { id: id(1), stay_start: todayAt('10:00'), stay_end: far, status: 'active' }, // giriş bugün
+      { id: id(2), stay_start: todayAt('14:00'), stay_end: far, status: 'upcoming' }, // giriş bugün
+      { id: id(3), stay_start: todayAt('12:00'), stay_end: far, status: 'cancelled' }, // iptal — sayılmaz
+      { id: id(4), stay_start: far, stay_end: todayAt('00:00'), status: 'active' }, // çıkış bugün
+      { id: id(5), stay_start: far, stay_end: far, status: 'active' },
+      { id: id(6), stay_start: far, stay_end: far, status: 'completed' },
+    ];
+    db.tables.payment_collections = [
+      { id: id(1), status: 'UNCONFIRMED' },
+      { id: id(2), status: 'UNCONFIRMED' },
+      { id: id(3), status: 'CONFIRMED' },
+    ];
+    db.tables.housekeeping_issues = [
+      { id: id(1), status: 'OPEN' },
+      { id: id(2), status: 'RESOLVED' },
+    ];
+    db.tables.units = [101, 102, 103, 104].map((n) => ({ id: id(n), name: String(n), property_id: id(1) }));
+    db.rpcs.cleaning_snapshot = snapshotFixture;
+  };
+
+  setup();
+  const c = await loadDashboardCounts();
+  eq(c.checkInsToday, 2, 'dashboard: check-ins today (cancelled excluded)');
+  eq(c.checkOutsToday, 1, 'dashboard: check-outs today');
+  eq(c.activeNow, 3, 'dashboard: active now');
+  eq(c.pendingPayments, 2, 'dashboard: payments waiting for approval');
+  eq(c.openIssues, 1, 'dashboard: open issues');
+  eq(c.dirtyUnits, 3, 'dashboard: Kirli units by the same rule as Temizlik, at the server clock (102, 103 and the never-marked 104)');
+  eq(db.requests.filter((r) => r.rpc === 'cleaning_snapshot').length, 1, 'dashboard: one cleaning_snapshot call');
+  eq(db.requests.filter((r) => r.table === 'housekeeping_tasks').length, 0, 'dashboard: the cleaning history is no longer downloaded');
   ok(
-    request.ops.some((o) => o.op === 'gte' && o.column === 'stay_end' && Date.parse(o.value) === from),
-    'listStaysForCleaning: lower bound is now − lookback',
+    db.requests.filter((r) => r.table === 'reservations').every((r) => r.head === true),
+    'dashboard: reservations are only COUNTED — no stay rows are downloaded for the tile',
   );
-  ok(
-    request.ops.some((o) => o.op === 'lt' && o.column === 'stay_end' && Date.parse(o.value) === to),
-    'listStaysForCleaning: upper bound is now + 1 day',
-  );
-  ok(CLEANING_LOOKBACK_DAYS >= 30, 'listStaysForCleaning: looks back at least a month');
+
+  // One count fails → that tile is unknown (null). The others still load.
+  setup();
+  db.beforeRequest = (i, r) => (r.table === 'housekeeping_issues' ? { error: { message: 'boom', code: 'X' } } : undefined);
+  let f = await loadDashboardCounts();
+  eq(f.openIssues, null, 'dashboard: a count that failed to load is null, not 0');
+  eq(f.checkInsToday, 2, 'dashboard: …and the other tiles still load');
+  eq(f.dirtyUnits, 3, 'dashboard: …the Kirli tile too');
+
+  // The cleaning snapshot fails → the Kirli tile is unknown.
+  setup();
+  db.beforeRequest = (i, r) => (r.rpc === 'cleaning_snapshot' ? { error: { message: 'boom', code: 'X' } } : undefined);
+  f = await loadDashboardCounts();
+  eq(f.dirtyUnits, null, 'dashboard: Kirli is null when the cleaning data did not load (it used to read 0)');
+  eq(f.activeNow, 3, 'dashboard: …and the rest still loads');
+
+  // The unit list fails → the Kirli tile is unknown too.
+  setup();
+  db.beforeRequest = (i, r) => (r.table === 'units' ? { error: { message: 'boom', code: 'X' } } : undefined);
+  f = await loadDashboardCounts();
+  eq(f.dirtyUnits, null, 'dashboard: Kirli is null when the unit list did not load');
+
+  // Everything fails → every tile unknown, and the call still does not throw.
+  setup();
+  db.beforeRequest = () => ({ error: { message: 'boom', code: 'X' } });
+  f = await loadDashboardCounts();
+  ok(Object.values(f).every((v) => v === null), 'dashboard: nothing loaded → every tile is null, none is 0');
+  eq(Object.keys(f).length, 6, 'dashboard: six tiles');
+
+  // A real zero is still zero.
+  setup();
+  db.tables.housekeeping_issues = [];
+  db.tables.payment_collections = [];
+  f = await loadDashboardCounts();
+  eq(f.openIssues, 0, 'dashboard: no open issues → 0');
+  eq(f.pendingPayments, 0, 'dashboard: nothing waiting → 0');
+}
+
+// ───── guests: the duplicate refusal and the audited lookup ─────
+// Since migration 147 a TC kimlik / passport that is already on file is refused
+// with SQLSTATE HG409 and a sentence that names nobody. The app recognises the
+// code and asks find_guest_by_identity(), which writes an audit row for every
+// guest it hands out.
+{
+  const guests = await src('guests.ts');
+  const { createGuest, updateGuest, findGuestByIdentity, DuplicateGuestError } = guests;
+  ok(typeof findGuestByIdentity === 'function', 'guests: findGuestByIdentity is exported');
+  ok(typeof DuplicateGuestError === 'function', 'guests: DuplicateGuestError is exported');
+
+  const caught = async (fn) => {
+    try {
+      await fn();
+    } catch (e) {
+      return e;
+    }
+    return null;
+  };
+  const isDuplicate = (e) => typeof DuplicateGuestError === 'function' && e instanceof DuplicateGuestError;
+  const REFUSAL = 'Bu TC kimlik numarası zaten kayıtlı. Aynı TC ile ikinci misafir oluşturulamaz — mevcut misafiri kullanın.';
+
+  // createGuest refused with HG409 → a DuplicateGuestError carrying the sentence
+  // as it is, without "(HG409)" stuck on its end.
+  db.reset();
+  db.rpcs.create_guest = () => ({ id: id(1) });
+  db.beforeRequest = () => ({ error: { message: REFUSAL, code: 'HG409' } });
+  let e = await caught(() => createGuest({ full_name: 'Tekrar', tc_kimlik: '17459967402' }));
+  ok(isDuplicate(e), 'createGuest: an HG409 refusal is a DuplicateGuestError');
+  eq(e && e.message, REFUSAL, 'createGuest: the refusal sentence is shown as written, without the code');
+  ok(e instanceof Error, 'createGuest: it is still an Error (screens that only read .message keep working)');
 
   db.reset();
-  db.tables.reservations = [];
-  eq((await listStaysForCleaning(now)).length, 0, 'listStaysForCleaning: empty table → []');
+  db.rpcs.update_guest = () => ({ id: id(1) });
+  db.beforeRequest = () => ({ error: { message: 'Bu pasaport numarası başka bir misafire ait. Aynı pasaport iki misafirde birden olamaz.', code: 'HG409' } });
+  e = await caught(() => updateGuest(id(1), { full_name: 'Tekrar', passport: 'U12345678' }));
+  ok(isDuplicate(e), 'updateGuest: an HG409 refusal is a DuplicateGuestError');
+
+  // Every other error stays what it was.
+  db.reset();
+  db.rpcs.create_guest = () => ({ id: id(1) });
+  db.beforeRequest = () => ({ error: { message: 'Misafir oluşturma yetkisi yok', code: 'P0001' } });
+  e = await caught(() => createGuest({ full_name: 'X' }));
+  ok(e && !isDuplicate(e), 'createGuest: a plain refusal (P0001) is NOT a duplicate');
+  eq(e && e.message, 'Misafir oluşturma yetkisi yok', 'createGuest: an authored message keeps its text, no code');
+  db.reset();
+  db.rpcs.create_guest = () => ({ id: id(1) });
+  db.beforeRequest = () => ({ error: { message: 'insert or update violates foreign key', code: '23503' } });
+  e = await caught(() => createGuest({ full_name: 'X' }));
+  ok(e && !isDuplicate(e) && /\(23503\)$/.test(e.message), 'createGuest: a database failure keeps its code for the bug report');
+
+  // findGuestByIdentity: one call, both numbers as given, rows mapped.
+  const rows = [
+    { id: id(11), full_name: 'Ahmet Genel', phone: '+90 555 000 00 01', matched: 'tc' },
+    { id: id(12), full_name: 'Ahmet Genel (eski kayıt)', phone: null, matched: 'tc' },
+  ];
+  db.reset();
+  db.rpcs.find_guest_by_identity = () => rows;
+  let found = await findGuestByIdentity({ tc_kimlik: '17459967402', passport: null });
+  eq(db.requests.length, 1, 'findGuestByIdentity: one request');
+  eq(db.requests[0].rpc, 'find_guest_by_identity', 'findGuestByIdentity: calls find_guest_by_identity');
+  eq(db.requests[0].args._tc_kimlik, '17459967402', 'findGuestByIdentity: sends the TC');
+  eq(db.requests[0].args._passport, null, 'findGuestByIdentity: an absent passport is sent as null');
+  eq(found.length, 2, 'findGuestByIdentity: EVERY guest holding the number (old duplicate records too)');
+  eq(found[0].id, id(11), 'findGuestByIdentity: id');
+  eq(found[0].full_name, 'Ahmet Genel', 'findGuestByIdentity: name');
+  eq(found[0].phone, '+90 555 000 00 01', 'findGuestByIdentity: phone');
+  eq(found[1].phone, null, 'findGuestByIdentity: a missing phone stays null');
+  eq(found[0].matched, 'tc', 'findGuestByIdentity: which number matched');
 
   db.reset();
-  db.tables.reservations = stays;
-  db.maxRows = 1000;
-  db.beforeRequest = (i) => (i === 1 ? { error: { message: 'network', code: 'X' } } : undefined);
-  await rejects(() => listStaysForCleaning(now), 'listStaysForCleaning: a failed page rejects', /network/);
+  db.rpcs.find_guest_by_identity = () => rows;
+  await findGuestByIdentity({ tc_kimlik: '  ', passport: ' u12-345 ' });
+  eq(db.requests[0].args._tc_kimlik, null, 'findGuestByIdentity: a blank TC is sent as null');
+  eq(db.requests[0].args._passport, 'u12-345', 'findGuestByIdentity: the passport is trimmed, otherwise as typed (the database normalises it)');
+
+  // Nothing to look up → no request at all: every call that finds a guest is
+  // written to the audit log, so the app does not call it for nothing.
+  for (const empty of [{}, { tc_kimlik: null, passport: null }, { tc_kimlik: '', passport: '   ' }]) {
+    db.reset();
+    db.rpcs.find_guest_by_identity = () => rows;
+    found = await findGuestByIdentity(empty);
+    eq(found.length, 0, `findGuestByIdentity: nothing to look up (${JSON.stringify(empty)}) → []`);
+    eq(db.requests.length, 0, 'findGuestByIdentity: …and no request is made');
+  }
+
+  db.reset();
+  db.rpcs.find_guest_by_identity = () => [];
+  eq((await findGuestByIdentity({ tc_kimlik: '17459967402' })).length, 0, 'findGuestByIdentity: nobody holds it → []');
+  db.reset();
+  db.rpcs.find_guest_by_identity = () => null;
+  eq((await findGuestByIdentity({ tc_kimlik: '17459967402' })).length, 0, 'findGuestByIdentity: an empty answer → []');
+
+  // One row per guest even if the database ever sent a guest twice.
+  db.reset();
+  db.rpcs.find_guest_by_identity = () => [rows[0], { ...rows[0], matched: 'passport' }];
+  eq((await findGuestByIdentity({ tc_kimlik: '17459967402', passport: 'U1' })).length, 1, 'findGuestByIdentity: a guest is listed once');
+
+  // A refusal (a role that may not look up) rejects with the server's sentence.
+  db.reset();
+  db.rpcs.find_guest_by_identity = () => rows;
+  db.beforeRequest = () => ({ error: { message: 'Kimlik numarasıyla misafir arama yetkiniz yok.', code: '42501' } });
+  e = await caught(() => findGuestByIdentity({ tc_kimlik: '17459967402' }));
+  eq(e && e.message, 'Kimlik numarasıyla misafir arama yetkiniz yok.', 'findGuestByIdentity: a refusal rejects with its sentence');
+
+  // A row that is not a guest rejects rather than be offered for selection.
+  db.reset();
+  db.rpcs.find_guest_by_identity = () => [{ id: null, full_name: 'x', phone: null, matched: 'tc' }];
+  await rejects(() => findGuestByIdentity({ tc_kimlik: '17459967402' }), 'findGuestByIdentity: a row without an id rejects', /okunamadı/);
 }
 
 done();

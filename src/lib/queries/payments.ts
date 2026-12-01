@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/queries/fetchAll';
+import { parseAmount } from '@/lib/amount';
 import type { Database, PaymentMethod, PaymentStatus } from '@/types/database';
 
 type PaymentCollectionRow = Database['public']['Tables']['payment_collections']['Row'];
@@ -154,14 +155,9 @@ export async function listPendingPaymentsForReservation(
 
   const rows = (data ?? []) as { id: string; amount: unknown; method: PaymentMethod; created_at: string }[];
   return rows.map((row) => {
-    // null and '' are refused explicitly: Number() turns both into 0.
-    const amount =
-      typeof row.amount === 'number'
-        ? row.amount
-        : typeof row.amount === 'string' && row.amount.trim() !== ''
-          ? Number(row.amount)
-          : NaN;
-    if (!Number.isFinite(amount)) {
+    // parseAmount refuses null and '' too: Number() turns both into 0.
+    const amount = parseAmount(row.amount);
+    if (Number.isNaN(amount)) {
       throw new Error('Ödemeler yüklenemedi: okunamayan bir tutar var.');
     }
     return { id: row.id, amount, method: row.method, created_at: row.created_at };
@@ -194,8 +190,10 @@ export async function loadReservationsWithPayments(): Promise<Map<string, number
   const map = new Map<string, number>();
   for (const row of data) {
     if (!row.reservation_id) continue;
-    const amount = Number(row.amount);
-    if (!Number.isFinite(amount)) {
+    // parseAmount refuses null and '' too: Number() turned both into 0 here,
+    // which would have understated what the guest paid without a word.
+    const amount = parseAmount(row.amount);
+    if (Number.isNaN(amount)) {
       throw new Error('Ödemeler yüklenemedi: okunamayan bir tutar var.');
     }
     map.set(row.reservation_id, (map.get(row.reservation_id) ?? 0) + amount);

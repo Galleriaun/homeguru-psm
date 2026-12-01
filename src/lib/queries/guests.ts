@@ -9,24 +9,45 @@ import type { GuestRow, DecryptedGuest } from '@/types/database';
  *          blocks in migrations 140/141
  *   42501  insufficient_privilege — e.g. "Bu misafire erişim yetkiniz yok"
  *          (get_guest_decrypted) and the fingerprint guard in migration 142
+ *   HG409  the TC kimlik / passport is already on file (migration 147)
  * For those, appending "(P0001)" is noise: the sentence already says everything
  * the user can act on.
  *
  * Every OTHER code is deliberately kept. On a genuine database failure (23503
  * foreign key, 23505 unique, …) the code is the useful half of a bug report.
  */
-const AUTHORED_CODES = new Set(['P0001', '42501']);
+const DUPLICATE_GUEST_CODE = 'HG409';
+const AUTHORED_CODES = new Set(['P0001', '42501', DUPLICATE_GUEST_CODE]);
+
+/**
+ * A guest could not be created / updated because its TC kimlik or passport
+ * number already belongs to a guest (SQLSTATE HG409, migration 147).
+ *
+ * The refusal names nobody — since 145 any role that makes reservations was
+ * told the NAME behind any number, with no trace. A screen that catches this
+ * asks findGuestByIdentity() instead, which is audited, and offers the existing
+ * guest for selection.
+ */
+export class DuplicateGuestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DuplicateGuestError';
+  }
+}
+
+const describeErr = (e: { message: string; details?: string; hint?: string; code?: string }) =>
+  `${e.message}${e.details ? ` — ${e.details}` : ''}${e.hint ? ` [${e.hint}]` : ''}${
+    e.code && !AUTHORED_CODES.has(e.code) ? ` (${e.code})` : ''
+  }`;
 
 /**
  * Formats a Supabase error for display. Same shape as the `wrapErr` in the
- * sibling query modules, minus the code for the authored errors above.
+ * sibling query modules, minus the code for the authored errors above. The
+ * duplicate refusal becomes a DuplicateGuestError so a screen can recognise it
+ * without reading the sentence.
  */
 const wrapErr = (e: { message: string; details?: string; hint?: string; code?: string }) =>
-  new Error(
-    `${e.message}${e.details ? ` — ${e.details}` : ''}${e.hint ? ` [${e.hint}]` : ''}${
-      e.code && !AUTHORED_CODES.has(e.code) ? ` (${e.code})` : ''
-    }`,
-  );
+  e.code === DUPLICATE_GUEST_CODE ? new DuplicateGuestError(describeErr(e)) : new Error(describeErr(e));
 
 /** Lightweight guest summary for list pages (no encrypted fields, no decryption). */
 export interface GuestSummary {
@@ -138,10 +159,67 @@ export async function updateGuest(id: string, input: GuestInput): Promise<GuestR
   return data;
 }
 
+/** A guest that already holds a TC kimlik / passport number. */
+export interface GuestIdentityMatch {
+  id: string;
+  full_name: string;
+  phone: string | null;
+  /** Which number matched: 'tc', 'passport' or 'tc+passport'. */
+  matched: string;
+}
+
+/**
+ * The guest(s) that already hold this TC kimlik and / or passport number —
+ * every one of them, old duplicate records included.
+ *
+ * Backed by find_guest_by_identity (migration 147): only for the roles that
+ * make reservations, a full 11-digit TC or a real passport only, and ONE AUDIT
+ * ROW PER GUEST RETURNED. Call it when there is a reason — after a
+ * DuplicateGuestError — not to browse. With nothing to look up it makes no
+ * request at all.
+ *
+ * The numbers are sent as typed (trimmed); the database normalises them exactly
+ * as create_guest does, so "found here" and "refused there" cannot disagree.
+ */
+export async function findGuestByIdentity(input: {
+  tc_kimlik?: string | null;
+  passport?: string | null;
+}): Promise<GuestIdentityMatch[]> {
+  const tc = (input.tc_kimlik ?? '').trim();
+  const passport = (input.passport ?? '').trim();
+  if (!tc && !passport) return [];
+
+  const { data, error } = await supabase.rpc('find_guest_by_identity', {
+    _tc_kimlik: tc || null,
+    _passport: passport || null,
+  });
+  if (error) throw wrapErr(error);
+
+  const seen = new Set<string>();
+  const out: GuestIdentityMatch[] = [];
+  for (const row of (data ?? []) as unknown[]) {
+    const r = row as { id?: unknown; full_name?: unknown; phone?: unknown; matched?: unknown } | null;
+    if (!r || typeof r.id !== 'string' || typeof r.full_name !== 'string') {
+      throw new Error('Kayıtlı misafir okunamadı.');
+    }
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    out.push({
+      id: r.id,
+      full_name: r.full_name,
+      phone: typeof r.phone === 'string' ? r.phone : null,
+      matched: typeof r.matched === 'string' ? r.matched : '',
+    });
+  }
+  return out;
+}
+
 /**
  * Quick-toggle the "Sorunlu Misafir" flag on a guest, with an optional note.
  * Backed by set_guest_problematic (migration 043) which runs SECURITY INVOKER
- * — RLS on guests is the security boundary, same as updateGuest.
+ * — RLS on guests is the security boundary, same as updateGuest. Since
+ * migration 147 it REJECTS when nothing was written (a guest this role may not
+ * edit); before, it resolved with an empty row and the dialog said "saved".
  */
 export async function setGuestProblematic(
   id: string,

@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
+import { signOutEverywhere, signOutThisDevice } from '@/lib/signOut';
 import type { Role } from '@/types/database';
 
 interface StaffProfile {
@@ -25,7 +26,18 @@ interface AuthContextValue {
   profile: StaffProfile | null;
   loading: boolean;
   signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
+  /**
+   * Çıkış Yap: ends the session on THIS device only — the account stays logged
+   * in everywhere else — and removes this device's push subscription. Rejects
+   * with a message to show when it could not; the device is then still logged
+   * in. See src/lib/signOut.ts.
+   */
   signOut: () => Promise<void>;
+  /**
+   * After a password change: ends EVERY session of the account, on every
+   * device. Rejects like signOut().
+   */
+  signOutEverywhere: () => Promise<void>;
   /**
    * Re-fetch staff_profiles for the current user. Call this after the user
    * edits their own profile so the header/drawer reflect the change without
@@ -110,9 +122,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       return { error };
     },
-    signOut: async () => {
-      await supabase.auth.signOut();
-    },
+    signOut: signOutThisDevice,
+    signOutEverywhere,
     refreshProfile,
   };
 

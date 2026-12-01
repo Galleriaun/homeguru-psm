@@ -1,5 +1,6 @@
 // Fixture for src/lib/paymentStatus.ts — imports the REAL module.
 // Run: node tests/paymentStatus.check.mjs
+import './support/alias.mjs';
 import { createHarness } from './support/harness.mjs';
 
 const { paymentState, PAYMENT_META, PAYMENT_LINE } = await import(
@@ -14,7 +15,6 @@ const cases = [
   // nothing collected
   [0, 12000, 'none'],
   [-5, 12000, 'none'],
-  [null, 12000, 'none'], // Number(null) is 0
   ['0', '12000', 'none'],
   [0, 0, 'none'],
 
@@ -40,12 +40,22 @@ const cases = [
   ['15000', 12000, 'over'],
   ['6000', '12000', 'partial'],
 
-  // a zero / missing total with money collected is an overpayment
+  // a zero total with money collected is an overpayment
   [100, 0, 'over'],
-  [100, null, 'over'],
 
   // UNREADABLE figures must never read as "Ödeme Alındı" (or anything else):
   // the state is unknown, so no badge is drawn.
+  // A MISSING figure is unreadable too. Number() turns null and '' into 0, so
+  // a stay with no total used to read "Fazladan Ödeme Alındı" (or "Ödeme
+  // Alınmadı" when nothing was paid) as if 0 had been agreed. Callers pass the
+  // raw total_amount; parseAmount() decides (src/lib/amount.ts).
+  [null, 12000, null],
+  [100, null, null],
+  ['', 12000, null],
+  [100, '', null],
+  [100, '   ', null],
+  [true, 12000, null],
+  [100, [], null],
   [NaN, 12000, null],
   [undefined, 12000, null],
   [100, undefined, null],

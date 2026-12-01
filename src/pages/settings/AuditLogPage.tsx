@@ -12,46 +12,11 @@ import { Card } from '@/components/ui/Card';
 import { DateInput } from '@/components/ui/DateInput';
 import { Select } from '@/components/ui/Select';
 import { cn, formatDateTime } from '@/lib/utils';
+import { actionLabel, eventAccent, eventSentence } from '@/lib/auditText';
 
 const PAGE_SIZE = 50;
 
-/** Turkish label for the raw `action` code (used in the filter dropdown). */
-const ACTION_LABELS: Record<string, string> = {
-  GUEST_DECRYPT: 'Misafir bilgisi görüntüleme',
-};
-
-const labelOr = (map: Record<string, string>, value: string): string =>
-  map[value] ?? value;
-
-/** Read a string field off the JSON metadata, safely. */
-function metaString(entry: AuditEntry, key: string): string | null {
-  const m = entry.metadata;
-  if (m && typeof m === 'object' && !Array.isArray(m)) {
-    const v = (m as Record<string, unknown>)[key];
-    return typeof v === 'string' ? v : null;
-  }
-  return null;
-}
-
-/**
- * Turn an audit row into a plain Turkish sentence describing what happened.
- * This is the whole point of the rewrite — the operator should read a
- * sentence, not decode JSON + raw enum codes.
- */
-function eventSentence(entry: AuditEntry): string {
-  if (entry.action === 'GUEST_DECRYPT') {
-    const name = metaString(entry, 'guest_name');
-    return name
-      ? `${name} adlı misafirin hassas bilgileri (TC kimlik / pasaport) görüntülendi`
-      : 'Bir misafirin hassas bilgileri görüntülendi';
-  }
-  return labelOr(ACTION_LABELS, entry.action);
-}
-
-/** Soft accent colour for the little category dot next to each event. */
-function eventAccent(action: string): string {
-  return action === 'GUEST_DECRYPT' ? 'bg-amber-500' : 'bg-stone-400';
-}
+// The Turkish label, sentence and accent of a row live in @/lib/auditText.
 
 export function AuditLogPage() {
   const { profile } = useAuth();
@@ -166,7 +131,7 @@ export function AuditLogPage() {
             onChange={setAction}
             options={[
               { value: '', label: 'Tümü' },
-              ...actionFacets.map((a) => ({ value: a, label: labelOr(ACTION_LABELS, a) })),
+              ...actionFacets.map((a) => ({ value: a, label: actionLabel(a) })),
             ]}
           />
           <DateInput label="Başlangıç" name="filter_from" value={from} onChange={setFrom} />

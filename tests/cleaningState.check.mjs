@@ -17,8 +17,16 @@
 import './support/alias.mjs';
 import { createHarness, id } from './support/harness.mjs';
 
-const { stayEndsAt, latestEndedStayPerUnit, cleaningState, cleaningStateByUnit, DEFAULT_CLEANING_STATUS } =
-  await import(new URL('../src/lib/cleaningState.ts', import.meta.url).href);
+const {
+  stayEndsAt,
+  stayEffectiveEnd,
+  nextStayEndAfter,
+  mergeLatestMarks,
+  latestEndedStayPerUnit,
+  cleaningState,
+  cleaningStateByUnit,
+  DEFAULT_CLEANING_STATUS,
+} = await import(new URL('../src/lib/cleaningState.ts', import.meta.url).href);
 const { checkoutTimeLabel } = await import(new URL('../src/lib/utils.ts', import.meta.url).href);
 const { ok, eq, done } = createHarness('cleaningState');
 
@@ -234,6 +242,167 @@ const NO4 = id(4);
   const other = cleaningStateByUnit([B2], new Map([[B5, mark('CLEAN', '2026-10-06T12:00')]]), [overnight(B5, '2026-10-06')], ist('2026-10-06T12:00'));
   eq(other.size, 1, 'only the units asked for');
   eq(other.get(B2).status, 'DIRTY', 'another unit’s mark or stay does not affect this one');
+}
+
+// ── 5. completed_at: a stay is over when it was completed, if that is earlier ─
+// Since migration 146 the database records when a stay was completed. Without
+// it, a guest who left early dirtied the unit TWICE: once when staff set
+// "Tamamlandı" (the database's own Kirli mark), and again at the booked
+// checkout time — after the room had been cleaned. That second time is the bug.
+ok(typeof stayEffectiveEnd === 'function', 'stayEffectiveEnd is exported');
+{
+  const at = (stays, marks, now) => cleaningStateByUnit([B2, B5, D7, NO4], marks, stays, ist(now));
+  const effective = (stay) => (typeof stayEffectiveEnd === 'function' ? stayEffectiveEnd(stay) : 'MISSING');
+
+  // Booked until 8 Oct. The guest leaves on the 6th; staff set "Tamamlandı" at
+  // 09:10, the database writes a Kirli mark at that moment (061) and stamps it.
+  const early = [overnight(B2, '2026-10-08', { status: 'completed', completed_at: istIso('2026-10-06T09:10') })];
+  const dirtyMark = new Map([[B2, mark('DIRTY', '2026-10-06T09:10')]]);
+  eq(at(early, dirtyMark, '2026-10-06T09:15').get(B2).status, 'DIRTY', 'early checkout: Kirli straight away, as before');
+
+  const cleaned = new Map([[B2, mark('CLEAN', '2026-10-06T10:00')]]);
+  eq(at(early, cleaned, '2026-10-06T10:05').get(B2).status, 'CLEAN', 'early checkout: Temiz once it is cleaned');
+  eq(at(early, cleaned, '2026-10-08T10:59').get(B2).status, 'CLEAN', 'early checkout: still Temiz just before the booked checkout');
+  eq(at(early, cleaned, '2026-10-08T11:00').get(B2).status, 'CLEAN', 'early checkout, cleaned → STILL Temiz at the original checkout time (it used to turn Kirli again)');
+  eq(at(early, cleaned, '2026-10-09T09:00').get(B2).status, 'CLEAN', 'early checkout: and it stays Temiz afterwards');
+  eq(effective(early[0]), ist('2026-10-06T09:10'), 'early checkout: the stay is over at the moment it was completed');
+  // The job's own arithmetic is NOT changed by completed_at: the status rule
+  // and the reservation's checkout label keep using the booked moment.
+  eq(stayEndsAt(early[0]), ist('2026-10-08T11:00'), 'stayEndsAt() still answers the booked checkout');
+
+  // Should the database's Kirli mark be missing, the stay itself dirties the
+  // unit — at the moment it was completed, and the card says that moment.
+  const cleanedBefore = new Map([[B2, mark('CLEAN', '2026-10-05T15:00')]]);
+  let s = at(early, cleanedBefore, '2026-10-06T09:15').get(B2);
+  eq(s.status, 'DIRTY', 'early checkout with no Kirli mark: the stay dirties the unit');
+  eq(s.stayEndedAt, istIso('2026-10-06T09:10'), '…and names the moment it was completed, not the booked checkout');
+  eq(at(early, cleanedBefore, '2026-10-06T09:09').get(B2).status, 'CLEAN', 'one minute before it was completed the stay has not ended');
+
+  // Stays completed before 146, and stays INSERTED as "Tamamlandı", have no
+  // completed_at: they keep the booked checkout, exactly as before.
+  for (const none of [undefined, null, '', 'nonsense']) {
+    const old = [overnight(B2, '2026-10-08', { status: 'completed', completed_at: none })];
+    eq(at(old, cleaned, '2026-10-08T10:59').get(B2).status, 'CLEAN', `no readable completed_at (${String(none)}): Temiz until the booked checkout`);
+    eq(at(old, cleaned, '2026-10-08T11:00').get(B2).status, 'DIRTY', `no readable completed_at (${String(none)}): Kirli at the booked checkout, as before`);
+  }
+
+  // The ordinary stay: the job completes it at 11:02, AFTER the 11:00 checkout.
+  // The earlier of the two is the checkout, so nothing moves.
+  const byJob = overnight(B2, '2026-10-06', { status: 'completed', completed_at: istIso('2026-10-06T11:02') });
+  eq(effective(byJob), ist('2026-10-06T11:00'), 'completed by the job at 11:02: the stay ended at 11:00');
+  eq(at([byJob], new Map([[B2, mark('CLEAN', '2026-10-06T11:01')]]), '2026-10-06T11:05').get(B2).status, 'CLEAN', 'a room cleaned at 11:01 is not dirtied again by the job running at 11:02');
+  // Completed by hand a day late (someone forgot): the checkout still decides.
+  eq(effective(overnight(B2, '2026-10-06', { status: 'completed', completed_at: istIso('2026-10-07T16:00') })), ist('2026-10-06T11:00'), 'completed long after the checkout: the checkout decides');
+  // Geç Çıkış counts in the booked moment it is compared with.
+  eq(effective(overnight(B2, '2026-10-06', { status: 'completed', late_checkout_hours: 3, completed_at: istIso('2026-10-06T12:30') })), ist('2026-10-06T12:30'), 'Geç Çıkış +3 (14:00), completed at 12:30: over at 12:30');
+  eq(effective(overnight(B2, '2026-10-06', { status: 'completed', late_checkout_hours: 3, completed_at: istIso('2026-10-06T14:02') })), ist('2026-10-06T14:00'), 'Geç Çıkış +3, completed by the job at 14:02: over at 14:00');
+
+  // completed_at means something only on a "Tamamlandı" stay. (The database
+  // clears it on any other status; this is the same rule, held here too.)
+  for (const status of ['pending', 'upcoming', 'active']) {
+    eq(effective(overnight(B2, '2026-10-08', { status, completed_at: istIso('2026-10-06T09:10') })), ist('2026-10-08T11:00'), `completed_at is ignored on a ${status} stay`);
+  }
+  // A cancelled stay never counts, stamped or not.
+  eq(latestEndedStayPerUnit([overnight(B2, '2026-10-08', { status: 'cancelled', completed_at: istIso('2026-10-06T09:10') })], ist('2026-10-09T09:00')).size, 0, 'a cancelled stay never dirties a unit, whatever completed_at says');
+  // An unreadable end date is still skipped, as before.
+  ok(Number.isNaN(effective({ ...early[0], stay_end: 'nonsense' })), 'an unreadable end date is not a time, even with a completed_at');
+
+  // Reopened by the database (146): status back to Aktif, completed_at cleared,
+  // checkout extended. The stay counts from its NEW checkout.
+  const reopened = [overnight(B2, '2026-10-09', { status: 'active', completed_at: null })];
+  eq(at(reopened, cleaned, '2026-10-08T11:00').get(B2).status, 'CLEAN', 'reopened and extended: not ended at the old checkout');
+  eq(at(reopened, cleaned, '2026-10-09T11:00').get(B2).status, 'DIRTY', 'reopened and extended: Kirli at the new checkout');
+
+  // Day-use, ended early by hand.
+  const dayuseEarly = [dayuse(NO4, '2026-10-06T18:00', { status: 'completed', completed_at: istIso('2026-10-06T15:30') })];
+  const no4cleaned = new Map([[NO4, mark('CLEAN', '2026-10-06T16:00')]]);
+  eq(at(dayuseEarly, no4cleaned, '2026-10-06T18:00').get(NO4).status, 'CLEAN', 'day-use ended early and cleaned: Temiz at its booked end');
+
+  // After an early checkout the NEXT guest still dirties the unit when they leave.
+  const thenNext = [early[0], overnight(B2, '2026-10-10', { status: 'active', completed_at: null })];
+  eq(at(thenNext, cleaned, '2026-10-09T12:00').get(B2).status, 'CLEAN', 'next guest staying: Temiz');
+  eq(at(thenNext, cleaned, '2026-10-10T11:00').get(B2).status, 'DIRTY', 'next guest leaves: Kirli');
+}
+
+// ── 6. When the screen has to look again ─────────────────────────────────────
+// The Temizlik screen computes the list at the server's time and re-reads at
+// the next moment a stay ends. This is that moment.
+ok(typeof nextStayEndAfter === 'function', 'nextStayEndAfter is exported');
+{
+  const next = (stays, now) => (typeof nextStayEndAfter === 'function' ? nextStayEndAfter(stays, ist(now)) : 'MISSING');
+  const stays = [
+    overnight(B2, '2026-10-06'), // 11:00
+    overnight(B5, '2026-10-06', { late_checkout_hours: 2 }), // 13:00
+    dayuse(NO4, '2026-10-06T10:30'), // 10:30
+    overnight(D7, '2026-10-05', { status: 'completed' }), // yesterday — past
+    dayuse(D7, '2026-10-06T09:30', { status: 'cancelled' }), // cancelled — never
+    dayuse(null, '2026-10-06T09:45'), // its birim was deleted — never
+    // booked until the 8th but completed this morning: already over, nothing left to wait for
+    overnight(B5, '2026-10-08', { status: 'completed', completed_at: istIso('2026-10-06T08:00') }),
+    { ...overnight(B2, '2026-10-06'), stay_end: 'nonsense' }, // unreadable — skipped
+  ];
+
+  eq(next([], '2026-10-06T09:00'), null, 'no stays → nothing to wait for');
+  eq(next(stays, '2026-10-06T09:00'), ist('2026-10-06T10:30'), 'the earliest end still ahead (cancelled, unit-less, past and already-completed stays do not count)');
+  eq(next(stays, '2026-10-06T10:29'), ist('2026-10-06T10:30'), 'one minute before');
+  eq(next(stays, '2026-10-06T10:30'), ist('2026-10-06T11:00'), 'a stay ending exactly now HAS ended → the next one');
+  eq(next(stays, '2026-10-06T11:00'), ist('2026-10-06T13:00'), 'Geç Çıkış hours count');
+  eq(next(stays, '2026-10-06T13:00'), null, 'nothing left → null');
+
+  // A stay INSERTED as "Tamamlandı" with its checkout ahead has no completed_at:
+  // it will dirty its unit at that checkout, so it is waited for.
+  eq(next([overnight(B2, '2026-10-07', { status: 'completed' })], '2026-10-06T09:00'), ist('2026-10-07T11:00'), 'born "Tamamlandı", checkout ahead → waited for');
+  // Every other status is waited for alike — the end time decides, not the status.
+  for (const status of ['pending', 'upcoming', 'active']) {
+    eq(next([overnight(B2, '2026-10-07', { status })], '2026-10-06T09:00'), ist('2026-10-07T11:00'), `${status}: waited for`);
+  }
+}
+
+// ── 7. A mark made on this screen against a refresh that started earlier ─────
+// The screen re-reads the list by itself. A re-read that was sent BEFORE the
+// cleaner tapped "Temiz" can arrive AFTER it, without that tap in it. Applied
+// as it is, the unit would jump back to Kirli until the next re-read.
+ok(typeof mergeLatestMarks === 'function', 'mergeLatestMarks is exported');
+{
+  const merge = (server, here) => (typeof mergeLatestMarks === 'function' ? mergeLatestMarks(server, here) : new Map());
+  const server = new Map([
+    [B2, mark('DIRTY', '2026-10-06T11:02')],
+    [B5, mark('CLEAN', '2026-10-06T09:00')],
+  ]);
+
+  let m = merge(server, new Map());
+  eq(m.size, 2, 'nothing marked here → the server list as it is');
+  eq(m.get(B2).status, 'DIRTY', '…unchanged');
+
+  // Tapped "Temiz" at 11:30; the snapshot in hand is older and does not know it.
+  m = merge(server, new Map([[B2, mark('CLEAN', '2026-10-06T11:30')]]));
+  eq(m.get(B2).status, 'CLEAN', 'a mark made here that is NEWER than the server\'s stays');
+  eq(m.get(B5).status, 'CLEAN', 'other units are untouched');
+
+  // The next snapshot contains that tap (same moment): the server's row is used.
+  const caughtUp = new Map([[B2, { ...mark('CLEAN', '2026-10-06T11:30'), updated_by: 'server-row' }]]);
+  m = merge(caughtUp, new Map([[B2, mark('CLEAN', '2026-10-06T11:30')]]));
+  eq(m.get(B2).updated_by, 'server-row', 'once the server has the same mark, the server\'s row is the one shown');
+
+  // Someone else marked the unit AFTER the tap made here: theirs is the latest.
+  m = merge(new Map([[B2, mark('DIRTY', '2026-10-06T12:00')]]), new Map([[B2, mark('CLEAN', '2026-10-06T11:30')]]));
+  eq(m.get(B2).status, 'DIRTY', 'a NEWER mark from the server wins over an older one made here');
+
+  // A unit the server has no mark for at all.
+  m = merge(new Map(), new Map([[D7, mark('CLEAN', '2026-10-06T11:30')]]));
+  eq(m.get(D7).status, 'CLEAN', 'a mark made here on a unit the server list does not have yet is kept');
+
+  // Unreadable times never make a mark "newer".
+  m = merge(server, new Map([[B2, { status: 'CLEAN', updated_at: 'nonsense' }]]));
+  eq(m.get(B2).status, 'DIRTY', 'a local mark with an unreadable time does not displace the server\'s');
+  m = merge(new Map([[B2, { status: 'DIRTY', updated_at: 'nonsense' }]]), new Map([[B2, mark('CLEAN', '2026-10-06T11:30')]]));
+  eq(m.get(B2).status, 'CLEAN', 'a server mark with an unreadable time yields to a readable one made here');
+
+  // Neither input is changed.
+  const here = new Map([[B2, mark('CLEAN', '2026-10-06T11:30')]]);
+  merge(server, here);
+  eq(server.get(B2).status, 'DIRTY', 'the server map is not modified');
+  eq(here.size, 1, 'the local map is not modified');
 }
 
 done();

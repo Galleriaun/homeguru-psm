@@ -14,9 +14,10 @@ import { queryTable } from './support/postgrestModel.mjs';
 const { ok, eq, rejects, done } = createHarness('wire');
 
 // ───── local PostgREST-like server ─────
-const state = { tables: {}, maxRows: Infinity, log: [], failAt: null };
+const state = { tables: {}, rpc: {}, maxRows: Infinity, log: [], failAt: null };
 const reset = (tables, maxRows = Infinity) => {
   state.tables = tables;
+  state.rpc = {};
   state.maxRows = maxRows;
   state.log = [];
   state.failAt = null;
@@ -37,6 +38,32 @@ const server = createServer((req, res) => {
   if (state.failAt === index) {
     return reply(500, {}, { message: 'boom', code: 'XX000', details: null, hint: null });
   }
+  // POST /rest/v1/rpc/<name> with a JSON body of arguments → the function's
+  // value as JSON. One value, so the row cap is not applied to it.
+  if (req.method === 'POST' && url.pathname.startsWith('/rest/v1/rpc/')) {
+    const name = url.pathname.slice('/rest/v1/rpc/'.length);
+    let raw = '';
+    req.on('data', (chunk) => (raw += chunk));
+    req.on('end', () => {
+      entry.rpc = name;
+      entry.contentType = req.headers['content-type'] ?? '';
+      try {
+        entry.body = raw === '' ? {} : JSON.parse(raw);
+      } catch {
+        return reply(400, {}, { message: 'bad json', code: 'TEST' });
+      }
+      if (!(name in state.rpc)) {
+        return reply(404, {}, {
+          code: 'PGRST202',
+          message: `Could not find the function public.${name} in the schema cache`,
+          details: null,
+          hint: null,
+        });
+      }
+      reply(200, {}, state.rpc[name](entry.body));
+    });
+    return;
+  }
   if (req.method !== 'GET' || !url.pathname.startsWith('/rest/v1/') || !(table in state.tables)) {
     return reply(404, {}, { message: `unexpected ${req.method} ${url.pathname}`, code: 'TEST' });
   }
@@ -55,7 +82,7 @@ const src = (path) => import(new URL(`../src/lib/queries/${path}`, import.meta.u
 const { listReservations, listReservationsInRange, listActiveReservations } = await src('reservations.ts');
 const { loadReservationsWithPayments, listPendingPaymentsForReservation } = await src('payments.ts');
 const { listLedgerForReservation } = await src('ledger.ts');
-const { listStaysForCleaning, CLEANING_LOOKBACK_DAYS } = await src('housekeeping.ts');
+const { loadCleaningSnapshot, CLEANING_LOOKBACK_DAYS } = await src('housekeeping.ts');
 const { listPricesInRange } = await src('property_nightly_prices.ts');
 const { listBlocksInRange } = await src('property_blocks.ts');
 const { listNotesInRange } = await src('property_date_notes.ts');
@@ -284,38 +311,51 @@ function reservations(n) {
   await rejects(() => listPendingPaymentsForReservation(R), 'pending payments: a failed request rejects', /boom/);
 }
 
-// ───── listStaysForCleaning ─────
+// ───── loadCleaningSnapshot ─────
+// One POST to /rest/v1/rpc/cleaning_snapshot (migration 146) replaces the two
+// table reads the Temizlik screen used to make.
 {
-  const now = new Date('2026-10-07T06:00:00Z');
-  const stays = Array.from({ length: 1300 }, (_, i) => ({
-    id: id(((i * 7919) % 1300) + 1),
-    unit_id: id(100 + (i % 24)),
-    stay_end: iso(now.getTime() + 2 * DAY - i * 2 * 3600000),
-    stay_type: i % 5 === 0 ? 'DAYUSE' : 'OVERNIGHT',
-    late_checkout_hours: i % 4,
-    status: i % 9 === 0 ? 'cancelled' : 'completed',
-  }));
-  const from = now.getTime() - CLEANING_LOOKBACK_DAYS * DAY;
-  const to = now.getTime() + DAY;
-  const expected = stays.filter((s) => Date.parse(s.stay_end) >= from && Date.parse(s.stay_end) < to);
+  const serverNow = '2026-10-07T06:00:00.123456+00:00';
+  const snapshot = {
+    server_now: serverNow,
+    marks: [
+      { unit_id: id(101), status: 'CLEAN', updated_at: '2026-10-06T12:15:00+00:00', updated_by: id(900) },
+      { unit_id: id(102), status: 'DIRTY', updated_at: '2026-10-07T05:02:00+00:00', updated_by: null },
+    ],
+    // More stays than the row cap: an rpc returns ONE value, so none is cut.
+    stays: Array.from({ length: 1300 }, (_, i) => ({
+      unit_id: id(100 + (i % 24)),
+      stay_end: iso(Date.parse('2026-10-07T00:00:00Z') - i * 2 * 3600000),
+      stay_type: i % 5 === 0 ? 'DAYUSE' : 'OVERNIGHT',
+      late_checkout_hours: i % 4,
+      status: i % 9 === 0 ? 'cancelled' : 'completed',
+      completed_at: i % 3 === 0 ? iso(Date.parse('2026-10-07T00:00:00Z') - i * 2 * 3600000) : null,
+    })),
+  };
 
-  reset({ reservations: stays }, 1000);
-  const rows = await listStaysForCleaning(now);
-  eq(rows.length, expected.length, 'listStaysForCleaning: every stay in the window, through the cap');
-  eq(
-    state.log[0].params.getAll('stay_end').join('|'),
-    `gte.${iso(from)}|lt.${iso(to)}`,
-    'listStaysForCleaning: [now − lookback, now + 1 day) on the wire',
-  );
-  eq(
-    state.log[0].params.get('select'),
-    'id,unit_id,stay_end,stay_type,late_checkout_hours,status',
-    'listStaysForCleaning: select on the wire (no guest or money columns)',
-  );
+  reset({}, 1000);
+  state.rpc.cleaning_snapshot = () => snapshot;
+  const snap = await loadCleaningSnapshot();
 
-  reset({ reservations: stays }, 1000);
-  state.failAt = 1;
-  await rejects(() => listStaysForCleaning(now), 'listStaysForCleaning: a failed second page rejects', /boom/);
+  eq(state.log.length, 1, 'loadCleaningSnapshot: one request on the wire');
+  eq(state.log[0].method, 'POST', 'loadCleaningSnapshot: POST');
+  eq(state.log[0].rpc, 'cleaning_snapshot', 'loadCleaningSnapshot: /rest/v1/rpc/cleaning_snapshot');
+  eq(JSON.stringify(state.log[0].body), JSON.stringify({ p_lookback_days: CLEANING_LOOKBACK_DAYS }), 'loadCleaningSnapshot: the lookback is the only argument');
+  ok(state.log[0].contentType.includes('application/json'), 'loadCleaningSnapshot: sent as JSON');
+  eq(snap.serverNow, Date.parse(serverNow), 'loadCleaningSnapshot: the server clock is read from the answer');
+  eq(snap.marks.size, 2, 'loadCleaningSnapshot: marks, keyed by unit');
+  eq(snap.stays.length, 1300, 'loadCleaningSnapshot: all 1300 stays arrive although the server caps rows at 1000');
+  eq(snap.stays[3].completed_at, snapshot.stays[3].completed_at, 'loadCleaningSnapshot: completed_at arrives');
+
+  reset({}, 1000);
+  state.rpc.cleaning_snapshot = () => snapshot;
+  state.failAt = 0;
+  await rejects(() => loadCleaningSnapshot(), 'loadCleaningSnapshot: a failed request rejects', /boom/);
+
+  // The function does not exist (app deployed before the migration): a clear
+  // rejection, not an empty list.
+  reset({}, 1000);
+  await rejects(() => loadCleaningSnapshot(), 'loadCleaningSnapshot: a missing function rejects', /cleaning_snapshot/);
 }
 
 // Every request in every scenario above was understood by the strict model:

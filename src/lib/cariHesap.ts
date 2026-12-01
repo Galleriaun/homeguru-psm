@@ -1,5 +1,6 @@
 import type { LedgerEntryType, PaymentMethod } from '@/types/database';
 import { tPaymentMethods } from '@/lib/utils';
+import { parseAmount } from '@/lib/amount';
 
 /**
  * What the Cari Hesap section of a reservation shows — its rows and its totals.
@@ -83,13 +84,12 @@ export interface CariView<L extends CariLedgerRow = CariLedgerRow> {
  * point it is not, and a settled account would read "Misafir borçlu".
  *
  * Anything that is not a readable number throws: on this screen it would
- * otherwise become part of a total. null and '' are refused explicitly —
+ * otherwise become part of a total. parseAmount() refuses null and '' too —
  * Number() turns both into 0.
  */
 function toKurus(raw: unknown): number {
-  const n =
-    typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  if (!Number.isFinite(n)) {
+  const n = parseAmount(raw);
+  if (Number.isNaN(n)) {
     throw new Error('Cari hesap gösterilemiyor: okunamayan bir tutar var.');
   }
   return Math.round(n * 100);

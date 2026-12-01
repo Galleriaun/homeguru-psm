@@ -5,9 +5,9 @@
 -- Everything happens inside ONE transaction that is ROLLED BACK at the end —
 -- no test data survives, so it is safe to run against the live project.
 --
--- Prerequisite: migrations 001–133 plus 140–142, 144 and 145 applied. The
+-- Prerequisite: migrations 001–133 plus 140–142 and 144–148 applied. The
 -- preflight block below names exactly which object is missing if you are behind.
--- (134–138 are not exercised here; 139's role mapping is, through PASS 34/35.)
+-- (134–138 are not exercised here; 139's role mapping is, through PASS 34–37.)
 --
 -- On success the last message is:   ALL TESTS PASSED (rolled back)
 -- On the first failed check it stops with:  FAIL: <what broke>
@@ -58,11 +58,31 @@
 --   • 145 The guest list is shared by every role that makes reservations: a
 --     Personel Bornova finds an Ana Grup guest, a Personel finds a Bornova
 --     guest, and a guest with no reservation at all is found too — so the
---     duplicate-TC refusal (140) names the existing guest instead of ending in
---     "kayıt size görünmüyor". Seeing is not editing: the update, the Sorunlu
---     flag, the TC / passport card and the Ek Misafir list all stay inside the
---     region until the guest has a reservation there. Temizlik and Onay
---     Bekliyor see exactly what they saw before.
+--     duplicate-TC refusal (140) no longer ends in "kayıt size görünmüyor".
+--     Seeing is not editing: the update, the Sorunlu flag, the TC / passport
+--     card and the Ek Misafir list all stay inside the region until the guest
+--     has a reservation there. Temizlik and Onay Bekliyor see exactly what
+--     they saw before.
+--   • 146 The database keeps a reservation's status honest. A "Tamamlandı"
+--     stay whose end is moved LATER, to a moment still ahead, is running again
+--     — whatever the screen sent, including nothing at all (a stale Takvim). It
+--     comes back under the double-booking rule, so a reopen onto a taken unit
+--     is refused. An early checkout set by hand stays "Tamamlandı". completed_at
+--     records when a stay was completed and cannot be written by a client.
+--     cleaning_snapshot() hands the Temizlik screen the server's clock, the
+--     latest mark per unit and the stays that decide "Kirli" — inside the
+--     caller's region, with no guest or money columns.
+--   • 147 "+ Ek Misafir" works for a guest picked from the shared list (the
+--     insert no longer reads the row back through the region-bound SELECT
+--     policy); a "Sorunlu" mark that writes nothing now raises instead of
+--     reporting success; the duplicate-TC / passport refusal names nobody and
+--     carries SQLSTATE HG409; find_guest_by_identity() returns the existing
+--     guest to the roles that make reservations and writes one audit row per
+--     match.
+--   • 148 Notification switches are per device: a push subscription carries its
+--     own list of switched-off events (NULL until the device has one). A user
+--     writes and deletes the row of their OWN device — the delete is what
+--     Çıkış Yap does — and can neither see, change nor delete anyone else's.
 --
 -- Note: 143 (the DB-level UNIQUE index) is OPTIONAL and may not be applied —
 -- it needs the duplicate rows cleaned up first. The tests never assume it; the
@@ -195,7 +215,37 @@ begin
   ) then
     raise exception 'FAIL: migration 145 not applied (guests_update does not carry the edit scope)';
   end if;
-  raise notice 'PREFLIGHT OK: migrations 126–132 + 140–142 + 144–145 present';
+  -- 146 moves the "end moved later → running again" rule into the database
+  -- and adds what the Temizlik screen reads.
+  if not exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'reservations'
+       and column_name = 'completed_at'
+  ) then
+    raise exception 'FAIL: migration 146 not applied (reservations.completed_at missing)';
+  end if;
+  if not exists (
+    select 1 from pg_trigger
+     where tgname = 'reservations_status_bookkeeping' and tgenabled <> 'D'
+  ) then
+    raise exception 'FAIL: migration 146 not applied (reservations_status_bookkeeping trigger missing or disabled)';
+  end if;
+  if to_regprocedure('public.cleaning_snapshot(integer)') is null then
+    raise exception 'FAIL: migration 146 not applied (cleaning_snapshot missing)';
+  end if;
+  -- 147 follows up 145: Ek Misafir, the Sorunlu mark, the audited lookup.
+  if to_regprocedure('public.find_guest_by_identity(text,text)') is null then
+    raise exception 'FAIL: migration 147 not applied (find_guest_by_identity missing)';
+  end if;
+  -- 148 gives each device (push subscription) its own notification switches.
+  if not exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'push_subscriptions'
+       and column_name = 'muted_events'
+  ) then
+    raise exception 'FAIL: migration 148 not applied (push_subscriptions.muted_events missing)';
+  end if;
+  raise notice 'PREFLIGHT OK: migrations 126–132 + 140–142 + 144–148 present';
 end $$;
 
 do $$
@@ -281,6 +331,43 @@ declare
   v_gf       uuid;   -- sıradaki rolün GÖRDÜĞÜ ama düzenleyememesi gereken misafir
   v_go       uuid;   -- aynı rolün kendi bölgesindeki misafir (pozitif kontrol)
   v_msg      text;
+  v_state    text;   -- yakalanan hatanın SQLSTATE'i
+
+  -- 146 rezervasyon durumu defteri. Birimler PASS 36'nın İÇİNDE açılır:
+  -- tarih aralıkları önceki testlerin konaklamalarıyla çakışmasın diye.
+  un36_a     uuid;   -- Ana Grup birimi (Smoke Otel)
+  un36_b     uuid;   -- Ana Grup, ikinci birim: "dolu birime yeniden açma"
+  un36_born  uuid;   -- Bornova birimi
+  r36        uuid;   -- sıradaki test konaklaması
+  r36_first  uuid;   -- (a)–(d) adımlarının konaklaması
+  r36_far    uuid;   -- sonu bir günden ileride olan konaklama (pencere dışı)
+  r36_block  uuid;   -- un36_b'yi dolduran aktif konaklama
+  v_at       timestamptz;  -- okunan completed_at
+  v_end      timestamptz;
+  v_snap     jsonb;        -- cleaning_snapshot() çıktısı
+
+  -- 147 misafir takip düzeltmeleri. TC / pasaport 29'daki gibi rastgeledir.
+  v_tc_g     text;   -- g37'nin TC'si
+  v_tc_h     text;   -- ek misafirin TC'si
+  v_tc_miss  text;   -- hiçbir misafirde OLMAYAN numara
+  v_tc_short text;   -- bir misafirde kayıtlı ama 10 haneli (eksik) numara
+  v_pp_g     text;   -- g37_pp'nin pasaportu
+  g37        uuid;   -- yalnızca Ana Grup'ta konaklamış, TC'li misafir
+  g37_pp     uuid;   -- pasaportlu, rezervasyonsuz misafir
+  g37_dup    uuid;   -- g37 ile aynı TC'yi taşıyan eski çift kayıt (143 yoksa)
+  gc37       uuid;   -- Personel Bornova'nın g37'ye eklediği ek misafir
+  ok_own     boolean;  -- pozitif kontrol: kendi bölgesinde işaret yazıldı mı
+  n2         bigint;
+  v_fid      uuid;   -- find_guest_by_identity() çıktısı
+  v_fname    text;
+  v_fphone   text;
+  v_fmatch   text;
+
+  -- 148 cihaz başına bildirim anahtarları. Uç noktalar RASTGELEDİR: endpoint
+  -- UNIQUE olduğu için sabit bir değer canlı bir abonelikle çakışabilirdi.
+  v_ep_mgr   text;     -- u_manager'ın cihazı
+  v_ep_adm   text;     -- u_admin'in cihazı
+  v_muted    text[];   -- okunan muted_events
 
   warn_count int := 0;
 begin
@@ -1351,8 +1438,10 @@ begin
   --       (a) rezervasyon açan roller üç misafiri de görür — iki yönde ve
   --           rezervasyonsuz misafir dâhil.
   --       (b) açılmaması gerekenler olduğu gibi kalır (Temizlik, Onay Bekliyor).
-  --       (c) ekran görüntüsündeki durum: aynı TC yine reddedilir, ama mesaj
-  --           artık mevcut misafirin ADINI verir.
+  --       (c) ekran görüntüsündeki durum: aynı TC yine reddedilir; "görünmüyor"
+  --           çıkmazı yoktur. 147'den beri mesaj kimsenin ADINI vermez ve
+  --           HG409 koduyla gelir: ad, denetim kaydı yazan
+  --           find_guest_by_identity() ile alınır (PASS 37).
   --       (d) görmek düzenlemek DEĞİLDİR. guests_update (028) yalnızca role
   --           bakıyordu ve kapsamını SELECT politikasından alıyordu; liste
   --           açılınca düzenleme de sessizce açılırdı. 145 eski kuralı
@@ -1458,8 +1547,11 @@ begin
   perform pg_temp.logout();
 
   -- (c) Ekran görüntüsündeki durum, iki yönde ve rezervasyonsuz misafir için.
-  --     Aynı TC yine reddedilmeli (140 kuralı yerinde), ama mesaj mevcut
-  --     misafirin adını vermeli: personel o adı Misafir alanında arayıp seçer.
+  --     Aynı TC yine reddedilmeli (140 kuralı yerinde) ve personel çıkmazda
+  --     kalmamalı ("görünmüyor" yok, "mevcut misafiri kullanın" var). 147'den
+  --     beri mesaj misafirin ADINI VERMEZ: bir TC numarasından ada giden yol
+  --     denetim kaydı yazmadan açık kalmasın diye. Ret HG409 koduyla gelir;
+  --     uygulama bu koda bakarak "Bu misafiri seç" listesini açar.
   for i in 1..3 loop
     v_uid := (array[u_pbornova, u_personel, u_pbornova])[i];
     v_who := (array['Personel Bornova / Ana Grup misafiri',
@@ -1469,10 +1561,13 @@ begin
     perform pg_temp.login(v_uid);
     ok := false;
     v_msg := null;
+    v_state := null;
     begin
       perform create_guest('Smoke Tekrar Kayit', (array[v_tc_d, v_tc_e, v_tc_f])[i]);
       ok := true;
-    exception when others then v_msg := sqlerrm;
+    exception when others then
+      v_msg := sqlerrm;
+      v_state := sqlstate;
     end;
     perform pg_temp.logout();
 
@@ -1480,12 +1575,17 @@ begin
       raise exception 'FAIL 35c: % — aynı TC ile ikinci misafir AÇILABİLDİ (140 kuralı delindi)', v_who;
     end if;
     if v_msg is null
-       or v_msg not like '%' || (array['Smoke Genel Misafir',
-                                       'Smoke Bornova Misafir',
-                                       'Smoke Rezervasyonsuz Misafir'])[i] || '%'
        or v_msg not like '%mevcut misafiri kullanın%'
        or v_msg like '%görünmüyor%' then
-      raise exception 'FAIL 35c: % — mesaj mevcut misafirin adını vermiyor, personel yine çıkmazda: %', v_who, v_msg;
+      raise exception 'FAIL 35c: % — mesaj personeli yine çıkmazda bırakıyor: %', v_who, v_msg;
+    end if;
+    if v_msg like '%' || (array['Smoke Genel Misafir',
+                                'Smoke Bornova Misafir',
+                                'Smoke Rezervasyonsuz Misafir'])[i] || '%' then
+      raise exception 'FAIL 35c: % — ret mesajı misafirin ADINI veriyor (denetim kaydı olmadan TC → ad): %', v_who, v_msg;
+    end if;
+    if v_state is distinct from 'HG409' then
+      raise exception 'FAIL 35c: % — ret HG409 koduyla gelmeli (uygulama "Bu misafiri seç" listesini bu koda bakarak açar), gelen kod: %', v_who, v_state;
     end if;
   end loop;
 
@@ -1641,6 +1741,868 @@ begin
   perform pg_temp.logout();
 
   raise notice 'PASS 35: misafir listesi rezervasyon açan her role ortak; düzenleme, kart ve ek misafir bölgede kaldı';
+
+  -- ═══════════════════════════════════════════════════════════════════════
+  -- 36) 146 — rezervasyon durumunun defterini VERİTABANI tutar.
+  --     Öncesinde "çıkış ileri alındı ve hâlâ ileride → konaklama yeniden
+  --     Aktif" kuralı üç ekranda (Uzat, Düzenle, Geç Çıkış) duruyordu ve
+  --     ekranın elindeki satır bayatsa işlemiyordu: Takvim 11:02'deki otomatik
+  --     tamamlamadan ÖNCE açılmış, Uzat SONRA basılmışsa konaklama misafir
+  --     içerideyken "Tamamlandı" kalıyordu. Tamamlanmış konaklama çift
+  --     rezervasyon kısıtının dışındadır (066) ve otomatik borçlandırılmaz
+  --     (088) — kural parayı ve çift rezervasyonu korur, ekrana bırakılamaz.
+  --
+  --     Sınananlar:
+  --       (a) iş (075) konaklamayı tamamlar → completed_at damgalanır, birim
+  --           Kirli işaretlenir (061). 146'nın trigger'ı işi engellemez.
+  --       (b) bayat ekran: durum HİÇ gönderilmeden çıkış ileri alınır →
+  --           yeniden Aktif, completed_at silinir, yeni Kirli işareti YAZILMAZ.
+  --       (c) elle "Tamamlandı" (erken çıkış) yerinde kalır; sonu oynatmayan
+  --           düzenleme ve Kısalt onu yeniden AÇMAZ.
+  --       (d) completed_at istemciden yazılamaz.
+  --       (e) yalnızca Geç Çıkış saati ile de yeniden açılır.
+  --       (f) ileri alınan ama yine GEÇMİŞTE kalan çıkış → dokunulmaz.
+  --       (g) girişi ileri bir günde olan konaklama "Yakında" olarak açılır.
+  --       (h) durum 'completed' olarak GÖNDERİLSE bile kural aynıdır.
+  --       (i) dolu birime yeniden açma reddedilir (23P01), hiçbir şey yazılmaz.
+  --       (j) cleaning_snapshot(): çağıranın bölgesi, birim başına son işaret,
+  --           misafir / para kolonu yok; Onay Bekliyor'a boş; anon'a kapalı.
+  --
+  --     Kendi birimlerini açar: tarih aralıkları önceki testlerin
+  --     konaklamalarıyla çakışmasın. Bu dosya canlı veritabanında koşar; her
+  --     UPDATE "where id = <testin satırı>" ile sınırlıdır — işin (075) gerçek,
+  --     süzülmemiş ifadesi burada ÇALIŞTIRILMAZ, ve cleaning_snapshot()
+  --     çıktısına yalnızca testin kendi birimleri için bakılır.
+  -- ═══════════════════════════════════════════════════════════════════════
+  perform pg_temp.logout();
+
+  insert into units (property_id, name, room_type, capacity, base_price)
+  values (p_hotel, 'Smoke Oda 36A', 'DOUBLE', 2, 1000.00) returning id into un36_a;
+  insert into units (property_id, name, room_type, capacity, base_price)
+  values (p_hotel, 'Smoke Oda 36B', 'DOUBLE', 2, 1000.00) returning id into un36_b;
+  insert into units (property_id, name, room_type, capacity, base_price)
+  values (p_born, 'Smoke Bornova Oda 36', 'DOUBLE', 2, 1000.00) returning id into un36_born;
+
+  -- (a) Çıkış saati geçmiş, hâlâ "Aktif" bir konaklama. İş onu tamamlar:
+  --     ifade 075'tekiyle aynıdır, yalnızca testin satırına daraltılmıştır.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_hotel, un36_a, g_guest, now() - interval '3 days', now() - interval '1 day',
+     'active', 1000.00, 0, u_reception)
+  returning id into r36_first;
+
+  select completed_at into v_at from reservations where id = r36_first;
+  if v_at is not null then
+    raise exception 'FAIL 36a: yeni açılan konaklamada completed_at dolu geldi (%)', v_at;
+  end if;
+
+  update reservations
+     set status = 'completed'
+   where id = r36_first
+     and status in ('active', 'upcoming')
+     and (
+       (stay_type = 'DAYUSE' and stay_end <= now())
+       or (
+         stay_type <> 'DAYUSE'
+         and stay_end
+             + interval '8 hours'
+             + (late_checkout_hours * interval '1 hour') <= now()
+       )
+     );
+  get diagnostics n = row_count;
+  if n <> 1 then
+    raise exception 'FAIL 36a: iş (075) biten konaklamayı tamamlamadı (% satır)', n;
+  end if;
+
+  select status, completed_at into v_status, v_at from reservations where id = r36_first;
+  if v_status <> 'completed' or v_at is distinct from now() then
+    raise exception 'FAIL 36a: tamamlanan konaklama damgalanmadı (durum %, completed_at %)', v_status, v_at;
+  end if;
+  select count(*) into n from housekeeping_tasks where unit_id = un36_a and status = 'DIRTY';
+  if n <> 1 then
+    raise exception 'FAIL 36a: tamamlanan konaklama birimi Kirli işaretlemedi (% işaret, 1 beklenirken)', n;
+  end if;
+
+  -- (b) Bayat ekran. Takvim bu konaklamayı hâlâ "Aktif" sanıyor; Uzat yalnızca
+  --     yeni çıkış tarihini gönderiyor — durum YOK.
+  perform pg_temp.login(u_reception);
+  update reservations set stay_end = now() + interval '1 day' where id = r36_first;
+  get diagnostics n = row_count;
+  perform pg_temp.logout();
+  if n <> 1 then
+    raise exception 'FAIL 36b (kontrol): Resepsiyon konaklamayı uzatamadı (% satır)', n;
+  end if;
+
+  select status, completed_at into v_status, v_at from reservations where id = r36_first;
+  if v_status <> 'active' then
+    raise exception 'FAIL 36b: çıkışı ileri alınan "Tamamlandı" konaklama yeniden Aktif OLMADI (durum %) — misafir içerideyken tamamlanmış kalıyor', v_status;
+  end if;
+  if v_at is not null then
+    raise exception 'FAIL 36b: yeniden açılan konaklamada completed_at silinmedi (%)', v_at;
+  end if;
+  select count(*) into n from housekeeping_tasks where unit_id = un36_a;
+  if n <> 1 then
+    raise exception 'FAIL 36b: yeniden açma birime yeni bir temizlik işareti yazdı (% işaret, 1 beklenirken)', n;
+  end if;
+
+  -- (c) Misafir erken çıktı: personel elle "Tamamlandı" yapar. Sonu hâlâ
+  --     ileride olsa da konaklama tamamlanmış KALIR ve birim Kirli olur.
+  perform pg_temp.login(u_reception);
+  update reservations set status = 'completed' where id = r36_first;
+  perform pg_temp.logout();
+
+  select status, completed_at into v_status, v_at from reservations where id = r36_first;
+  if v_status <> 'completed' or v_at is distinct from now() then
+    raise exception 'FAIL 36c: elle tamamlama (erken çıkış) tutmadı ya da damgalanmadı (durum %, completed_at %)', v_status, v_at;
+  end if;
+  select count(*) into n from housekeeping_tasks where unit_id = un36_a and status = 'DIRTY';
+  if n <> 2 then
+    raise exception 'FAIL 36c: elle tamamlama birimi Kirli işaretlemedi (% işaret, 2 beklenirken)', n;
+  end if;
+
+  -- Sonu oynatmayan bir düzenleme (not) onu yeniden AÇMAZ…
+  perform pg_temp.login(u_reception);
+  update reservations set note = 'Smoke 146 not' where id = r36_first;
+  perform pg_temp.logout();
+  select status, completed_at into v_status, v_at from reservations where id = r36_first;
+  if v_status <> 'completed' or v_at is distinct from now() then
+    raise exception 'FAIL 36c: sonu ileride olan ama OYNATILMAYAN tamamlanmış konaklama yeniden açıldı ya da damgası değişti (durum %, completed_at %)', v_status, v_at;
+  end if;
+
+  -- …Kısalt (çıkış GERİ alınır, yine ileride) de açmaz.
+  perform pg_temp.login(u_reception);
+  update reservations set stay_end = now() + interval '12 hours' where id = r36_first;
+  perform pg_temp.logout();
+  select status, completed_at into v_status, v_at from reservations where id = r36_first;
+  if v_status <> 'completed' or v_at is distinct from now() then
+    raise exception 'FAIL 36c: Kısalt tamamlanmış konaklamanın durumunu ya da damgasını değiştirdi (durum %, completed_at %)', v_status, v_at;
+  end if;
+
+  -- (d) completed_at istemciden yazılamaz: trigger kendi değerini korur.
+  perform pg_temp.login(u_admin);
+  update reservations set completed_at = now() - interval '1 year' where id = r36_first;
+  get diagnostics n = row_count;
+  perform pg_temp.logout();
+  if n <> 1 then
+    raise exception 'FAIL 36d (kontrol): Yönetici konaklamayı güncelleyemedi (% satır)', n;
+  end if;
+  select completed_at into v_at from reservations where id = r36_first;
+  if v_at is distinct from now() then
+    raise exception 'FAIL 36d: completed_at istemciden DEĞİŞTİRİLEBİLDİ (%)', v_at;
+  end if;
+
+  -- (e) Yalnızca Geç Çıkış: çıkış saati 1,5 saat önce geçti; +2 saat verilince
+  --     son yarım saat İLERİDE. Tarih değişmedi, durum gönderilmedi.
+  --     completed_at INSERT'te de yazılamaz: "Tamamlandı" doğan satır damgasız
+  --     kalır ve temizlik kuralında bugünkü gibi nominal çıkış saatini kullanır.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by, completed_at)
+  values
+    (p_hotel, un36_a, g_guest, now() - interval '2 days', now() - interval '9 hours 30 minutes',
+     'completed', 1000.00, 0, u_reception, now() - interval '1 year')
+  returning id into r36;
+
+  select completed_at into v_at from reservations where id = r36;
+  if v_at is not null then
+    raise exception 'FAIL 36e: completed_at INSERT ile yazılabildi (%)', v_at;
+  end if;
+
+  perform pg_temp.login(u_reception);
+  update reservations set late_checkout_hours = 2 where id = r36;
+  perform pg_temp.logout();
+  select status into v_status from reservations where id = r36;
+  if v_status <> 'active' then
+    raise exception 'FAIL 36e: Geç Çıkış ile sonu ileri alınan "Tamamlandı" konaklama yeniden Aktif OLMADI (durum %)', v_status;
+  end if;
+
+  -- Aktif bir satırda da istemci completed_at yazamaz.
+  perform pg_temp.login(u_admin);
+  update reservations set completed_at = now() where id = r36;
+  perform pg_temp.logout();
+  select completed_at into v_at from reservations where id = r36;
+  if v_at is not null then
+    raise exception 'FAIL 36e: aktif konaklamaya istemciden completed_at yazılabildi (%)', v_at;
+  end if;
+
+  -- (f) Eski bir kaydın düzeltilmesi: çıkış ileri alınır ama yine GEÇMİŞTE.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_hotel, un36_a, g_guest, now() - interval '20 days', now() - interval '10 days',
+     'completed', 1000.00, 0, u_reception)
+  returning id into r36;
+
+  perform pg_temp.login(u_reception);
+  update reservations set stay_end = now() - interval '5 days' where id = r36;
+  perform pg_temp.logout();
+  select status into v_status from reservations where id = r36;
+  if v_status <> 'completed' then
+    raise exception 'FAIL 36f: çıkışı ileri alınan ama yine geçmişte kalan konaklama yeniden açıldı (durum %)', v_status;
+  end if;
+
+  -- (g) Girişi ileri bir günde olan "Tamamlandı" konaklama (ender): uzatılınca
+  --     "Aktif" değil "Yakında" olur — formun yeni kayıtta yaptığı ayrım.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_hotel, un36_a, g_guest, now() + interval '2 days', now() + interval '3 days',
+     'completed', 1000.00, 0, u_reception)
+  returning id into r36_far;
+
+  perform pg_temp.login(u_reception);
+  update reservations set stay_end = now() + interval '4 days' where id = r36_far;
+  perform pg_temp.logout();
+  select status into v_status from reservations where id = r36_far;
+  if v_status <> 'upcoming' then
+    raise exception 'FAIL 36g: girişi ileri bir günde olan konaklama "Yakında" olarak açılmadı (durum %)', v_status;
+  end if;
+
+  -- (h) Durum 'completed' olarak GÖNDERİLSE bile (eski uygulama sürümü, elle
+  --     hazırlanmış çağrı) kural aynıdır: çıkış ileri alındıysa konaklama sürer.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_born, un36_born, g_guest, now() - interval '6 days', now() - interval '4 days',
+     'completed', 1000.00, 0, u_reception)
+  returning id into r36;
+
+  perform pg_temp.login(u_admin);
+  update reservations
+     set status = 'completed', stay_end = now() + interval '20 hours'
+   where id = r36;
+  perform pg_temp.logout();
+  select status into v_status from reservations where id = r36;
+  if v_status <> 'active' then
+    raise exception 'FAIL 36h: durum ''completed'' gönderilerek uzatılan konaklama yeniden Aktif OLMADI (durum %)', v_status;
+  end if;
+
+  -- (i) Yeniden açılan konaklama çift rezervasyon kuralına geri döner. Birim
+  --     bu arada başkasına verilmişse uzatma REDDEDİLİR, hiçbir şey yazılmaz.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_hotel, un36_b, g_guest, now() - interval '3 days', now() - interval '1 day',
+     'completed', 1000.00, 0, u_reception)
+  returning id into r36;
+
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_hotel, un36_b, g_guest, now() - interval '1 day', now() + interval '2 days',
+     'active', 1000.00, 0, u_reception)
+  returning id into r36_block;
+
+  perform pg_temp.login(u_reception);   -- bloğun DIŞINDA (PASS 34f notu)
+  ok := false;
+  begin
+    update reservations set stay_end = now() + interval '1 day' where id = r36;
+    ok := true;
+  exception when exclusion_violation then null;
+  end;
+  perform pg_temp.logout();
+  if ok then
+    raise exception 'FAIL 36i: dolu bir birime uzatma KABUL EDİLDİ — çift rezervasyon';
+  end if;
+  select status, stay_end into v_status, v_end from reservations where id = r36;
+  if v_status <> 'completed' or v_end is distinct from now() - interval '1 day' then
+    raise exception 'FAIL 36i: reddedilen uzatma iz bıraktı (durum %, çıkış %)', v_status, v_end;
+  end if;
+
+  -- (j) cleaning_snapshot(). un36_born için iki işaret: eskisi Kirli, yenisi
+  --     Temiz — yalnızca sonuncusu dönmeli.
+  insert into housekeeping_tasks (property_id, unit_id, status, updated_by, updated_at)
+  values (p_born, un36_born, 'DIRTY', u_admin, now() - interval '2 hours'),
+         (p_born, un36_born, 'CLEAN', u_admin, now() - interval '1 hour');
+
+  -- Personel Bornova: kendi bölgesi gelir, Ana Grup gelmez.
+  perform pg_temp.login(u_pbornova);
+  v_snap := cleaning_snapshot();
+  perform pg_temp.logout();
+
+  if (v_snap ->> 'server_now')::timestamptz is distinct from now() then
+    raise exception 'FAIL 36j: cleaning_snapshot sunucu saatini vermiyor (%)', v_snap ->> 'server_now';
+  end if;
+  if jsonb_typeof(v_snap -> 'marks') is distinct from 'array'
+     or jsonb_typeof(v_snap -> 'stays') is distinct from 'array' then
+    raise exception 'FAIL 36j: cleaning_snapshot iki liste döndürmüyor';
+  end if;
+
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' = un36_born::text and e ->> 'status' = 'active';
+  if n <> 1 then
+    raise exception 'FAIL 36j: Personel Bornova kendi bölgesindeki konaklamayı almadı (% satır)', n;
+  end if;
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' in (un36_a::text, un36_b::text);
+  select count(*) into n2 from jsonb_array_elements(v_snap -> 'marks') e
+   where e ->> 'unit_id' in (un36_a::text, un36_b::text);
+  if n <> 0 or n2 <> 0 then
+    raise exception 'FAIL 36j: Personel Bornova ANA GRUP birimlerinin temizlik verisini alıyor (% konaklama, % işaret)', n, n2;
+  end if;
+
+  select count(*), max(e ->> 'status') into n, v_status
+    from jsonb_array_elements(v_snap -> 'marks') e
+   where e ->> 'unit_id' = un36_born::text;
+  if n <> 1 or v_status <> 'CLEAN' then
+    raise exception 'FAIL 36j: birim başına SON işaret bekleniyordu (1 satır, Temiz); gelen % satır, %', n, v_status;
+  end if;
+
+  -- Temizlik personeli bu veriyi yükler: misafir ya da para kolonu OLMAMALI.
+  select string_agg(k, ',' order by k) into v_msg
+    from jsonb_array_elements(v_snap -> 'stays') e, jsonb_object_keys(e) k
+   where e ->> 'unit_id' = un36_born::text;
+  if v_msg is distinct from 'completed_at,late_checkout_hours,status,stay_end,stay_type,unit_id' then
+    raise exception 'FAIL 36j: konaklama satırının kolonları beklenenden farklı: %', v_msg;
+  end if;
+  select string_agg(k, ',' order by k) into v_msg
+    from jsonb_array_elements(v_snap -> 'marks') e, jsonb_object_keys(e) k
+   where e ->> 'unit_id' = un36_born::text;
+  if v_msg is distinct from 'status,unit_id,updated_at,updated_by' then
+    raise exception 'FAIL 36j: işaret satırının kolonları beklenenden farklı: %', v_msg;
+  end if;
+
+  -- Personel (Ana Grup): un36_a'nın üç konaklaması gelir — (a)–(d) satırı
+  -- damgasıyla; sonu bir günden ileride olan (g) satırı pencerenin dışındadır.
+  perform pg_temp.login(u_personel);
+  v_snap := cleaning_snapshot();
+  perform pg_temp.logout();
+
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' = un36_a::text;
+  if n <> 3 then
+    raise exception 'FAIL 36j: Personel un36_a için 3 konaklama almalıydı (bitenler + bir gün içinde bitecek olan), gelen %', n;
+  end if;
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' = un36_a::text
+     and e ->> 'status' = 'completed'
+     and (e ->> 'completed_at')::timestamptz = now();
+  if n <> 1 then
+    raise exception 'FAIL 36j: elle tamamlanan konaklama completed_at ile gelmedi (% satır)', n;
+  end if;
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' = un36_born::text;
+  select count(*) into n2 from jsonb_array_elements(v_snap -> 'marks') e
+   where e ->> 'unit_id' = un36_born::text;
+  if n <> 0 or n2 <> 0 then
+    raise exception 'FAIL 36j: Personel BORNOVA biriminin temizlik verisini alıyor (% konaklama, % işaret)', n, n2;
+  end if;
+
+  -- Bakış süresi: 1 gün verilince 5 gün önce biten (f) satırı düşer.
+  perform pg_temp.login(u_personel);
+  v_snap := cleaning_snapshot(1);
+  -- Sınır dışı değerler hata vermez (fonksiyon kendisi sınırlar).
+  perform cleaning_snapshot(null);
+  perform cleaning_snapshot(0);
+  perform cleaning_snapshot(-7);
+  perform cleaning_snapshot(100000);
+  perform pg_temp.logout();
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' = un36_a::text;
+  if n <> 2 then
+    raise exception 'FAIL 36j: 1 günlük bakışta un36_a için 2 konaklama bekleniyordu, gelen %', n;
+  end if;
+
+  -- Temizlik: ekranın asıl kullanıcısı. Veriyi alabilmeli.
+  perform pg_temp.login(u_house);
+  v_snap := cleaning_snapshot();
+  perform pg_temp.logout();
+  select count(*) into n from jsonb_array_elements(v_snap -> 'stays') e
+   where e ->> 'unit_id' = un36_a::text;
+  select count(*) into n2 from jsonb_array_elements(v_snap -> 'marks') e
+   where e ->> 'unit_id' = un36_a::text and e ->> 'status' = 'DIRTY';
+  if n <> 3 or n2 <> 1 then
+    raise exception 'FAIL 36j: Temizlik kendi ekranının verisini alamıyor (% konaklama, % işaret; 3 ve 1 beklenirken)', n, n2;
+  end if;
+
+  -- Onay Bekliyor: iki liste de boş.
+  perform pg_temp.login(u_pending);
+  v_snap := cleaning_snapshot();
+  perform pg_temp.logout();
+  if jsonb_array_length(v_snap -> 'marks') <> 0 or jsonb_array_length(v_snap -> 'stays') <> 0 then
+    raise exception 'FAIL 36j: Onay Bekliyor temizlik verisi alıyor (% işaret, % konaklama)',
+      jsonb_array_length(v_snap -> 'marks'), jsonb_array_length(v_snap -> 'stays');
+  end if;
+
+  if has_function_privilege('anon', 'public.cleaning_snapshot(integer)', 'EXECUTE') then
+    raise exception 'FAIL 36j: cleaning_snapshot oturum açmamış istemciye (anon) açık';
+  end if;
+  if not has_function_privilege('authenticated', 'public.cleaning_snapshot(integer)', 'EXECUTE') then
+    raise exception 'FAIL 36j: cleaning_snapshot oturum açmış kullanıcıya kapalı — Temizlik ekranı yüklenemez';
+  end if;
+
+  raise notice 'PASS 36: durum defteri veritabanında — uzatılan tamamlanmış konaklama yeniden açılır, erken çıkış kalır, cleaning_snapshot bölgede';
+
+  -- ═══════════════════════════════════════════════════════════════════════
+  -- 37) 147 — 145'in ardından kalan üç açık.
+  --       (a) "+ Ek Misafir": listeden seçilen başka bölge misafirine (ve hiç
+  --           rezervasyonu olmayan misafire) eklenebilmeli. create_companion
+  --           (042) SECURITY INVOKER'dı ve INSERT … RETURNING yapıyordu;
+  --           RETURNING satırı bölgeye bağlı SELECT politikasından geçirmek
+  --           zorunda olduğu için ekleme 42501 ile reddediliyordu. Eklemek
+  --           görmek DEĞİLDİR: ek misafir listesi bölgede kalır (PASS 35e).
+  --       (b) "Sorunlu Misafir": hiçbir satır güncellenmediğinde hata verir.
+  --           Öncesinde Yönetici Bornova bir Ana Grup misafirini işaretlediğinde
+  --           çağrı hatasız dönüyor, ekran "kaydedildi" diyor, hiçbir şey
+  --           yazılmıyordu.
+  --       (c) find_guest_by_identity(): rezervasyon açan roller TC / pasaport
+  --           numarasıyla mevcut misafiri bulur; HER eşleşme denetim kaydı
+  --           yazar. Temizlik ve Onay Bekliyor reddedilir. Bulunamayan ya da
+  --           eksik numara hiçbir şey döndürmez ve hiçbir şey yazmaz.
+  --       (d) aynı TC / pasaport, oluşturma ve düzenleme yollarında yine
+  --           reddedilir; ret kimsenin adını vermez ve HG409 koduyla gelir.
+  --
+  --     Kendi misafirlerini açar (PASS 35'in misafiri (f) adımından sonra
+  --     Bornova misafiri de olmuştur). Sayımlar testin KENDİ satırlarıyladır.
+  -- ═══════════════════════════════════════════════════════════════════════
+  perform pg_temp.logout();
+
+  v_tc_g    := '3' || lpad((floor(random() * 10000000000))::bigint::text, 10, '0');
+  v_tc_h    := '2' || lpad((floor(random() * 10000000000))::bigint::text, 10, '0');
+  -- 0 ile başlayan 11 hane geçerli bir TC olamaz: gerçek bir misafirle
+  -- tesadüfen eşleşmez.
+  v_tc_miss := '0' || lpad((floor(random() * 10000000000))::bigint::text, 10, '0');
+  v_pp_g    := 'SMK' || lpad((floor(random() * 100000000))::bigint::text, 8, '0');
+
+  -- 10 haneli (eksik) bir numara: 1 ile başlar, yukarıdakilerle çakışmaz.
+  v_tc_short := '1' || lpad((floor(random() * 1000000000))::bigint::text, 9, '0');
+
+  perform pg_temp.login(u_admin);
+  select g.id into g37    from create_guest('Smoke 147 Misafir', v_tc_g, null, '5550000147') g;
+  select g.id into g37_pp from create_guest('Smoke 147 Pasaport', null, v_pp_g) g;
+  perform create_guest('Smoke 147 Kisa Numara', v_tc_short);
+  perform pg_temp.logout();
+  if g37 is null or g37_pp is null then
+    raise exception 'FAIL 37 (fixture): test misafirleri açılamadı';
+  end if;
+
+  -- g37 yalnızca Ana Grup'ta konakladı (bitmiş konaklama); g37_pp'nin
+  -- rezervasyonu yok.
+  insert into reservations
+    (property_id, unit_id, guest_id, stay_start, stay_end, status,
+     total_amount, deposit, created_by)
+  values
+    (p_hotel, un_hotel, g37, now() - interval '50 days', now() - interval '48 days',
+     'completed', 1000.00, 0, u_reception);
+
+  -- (a) Personel Bornova, listeden seçtiği Ana Grup misafirine ek misafir ekler.
+  perform pg_temp.login(u_pbornova);
+
+  select count(*) into n from guests where id = g37;
+  select count(*) into n2 from reservations where guest_id = g37;
+  if n <> 1 or n2 <> 0 then
+    raise exception 'FAIL 37a (kontrol): Personel Bornova misafiri görmeli (%), konaklamasını görmemeli (%) — aksi hâlde test bir şey kanıtlamaz', n, n2;
+  end if;
+
+  begin
+    select c.id, c.full_name, c.created_at into gc37, v_fname, v_at
+      from create_companion(g37, 'Smoke 147 Ek Misafir', 'Eş', null, 'Türkiye', v_tc_h, null) c;
+  exception when others then
+    raise exception 'FAIL 37a: Personel Bornova, listeden seçtiği Ana Grup misafirine EK MİSAFİR EKLEYEMEDİ: % (%)', sqlerrm, sqlstate;
+  end;
+  if gc37 is null or v_fname is distinct from 'Smoke 147 Ek Misafir' or v_at is distinct from now() then
+    raise exception 'FAIL 37a: create_companion yazdığı satırı döndürmedi (id %, ad %, created_at %)', gc37, v_fname, v_at;
+  end if;
+
+  -- Eklemek görmek değildir (145'in kararı): liste bölgede kalır.
+  select count(*) into n from guest_companions where id = gc37;
+  if n <> 0 then
+    raise exception 'FAIL 37a: Personel Bornova, Ana Grup misafirinin ek misafirini GÖRÜYOR — 147 yalnızca eklemeyi açmalıydı';
+  end if;
+  perform pg_temp.logout();
+
+  -- Tablo sahibi olarak: satır gerçekten ve doğru yazılmış olmalı.
+  select count(*) into n from guest_companions
+   where id = gc37 and guest_id = g37
+     and full_name = 'Smoke 147 Ek Misafir' and relationship = 'Eş'
+     and nationality = 'Türkiye' and birth_date is null
+     and tc_kimlik_encrypted is not null and passport_encrypted is null
+     and created_at = now();
+  if n <> 1 then
+    raise exception 'FAIL 37a: ek misafir satırı beklendiği gibi yazılmadı';
+  end if;
+
+  -- Hiç rezervasyonu olmayan misafire de eklenebilmeli (Personel, Ana Grup).
+  perform pg_temp.login(u_personel);
+  begin
+    perform create_companion(g37_pp, 'Smoke 147 Ek Misafir 2');
+  exception when others then
+    raise exception 'FAIL 37a: Personel, rezervasyonu olmayan misafire ek misafir ekleyemedi: % (%)', sqlerrm, sqlstate;
+  end;
+
+  -- Rezervasyon açmayan rol ekleyemez (politika değişmedi).
+  perform pg_temp.login(u_house);
+  ok := false;
+  begin
+    perform create_companion(g37, 'Smoke 147 Yetkisiz');
+    ok := true;
+  exception when insufficient_privilege then null;
+  end;
+  perform pg_temp.logout();
+  select count(*) into n from guest_companions
+   where guest_id = g37 and full_name = 'Smoke 147 Yetkisiz';
+  if ok or n <> 0 then
+    raise exception 'FAIL 37a: Temizlik ek misafir EKLEYEBİLDİ';
+  end if;
+
+  -- (b) "Sorunlu Misafir" — Yönetici Bornova, düzenleyemediği Ana Grup misafiri.
+  perform pg_temp.login(u_ybornova);
+  select count(*) into n from guests where id = g37;
+  if n <> 1 then
+    raise exception 'FAIL 37b (kontrol): Yönetici Bornova misafiri görmüyor, test anlamsız';
+  end if;
+  ok := false;
+  v_state := null;
+  begin
+    perform set_guest_problematic(g37, true, 'Smoke 147 yetkisiz isaret');
+    ok := true;
+  exception when others then v_state := sqlstate;
+  end;
+
+  -- Pozitif kontrol: kendi bölgesinin misafirini işaretlemeye devam eder
+  -- (g_bornova — PASS 35'in Bornova misafiri).
+  select p.is_problematic into ok_own
+    from set_guest_problematic(g_bornova, true, 'Smoke 147 isaret') p;
+  perform pg_temp.logout();
+
+  if ok then
+    raise exception 'FAIL 37b: hiçbir şey yazmayan "Sorunlu" işareti BAŞARILI döndü — ekran "kaydedildi" der, misafir işaretsiz kalır';
+  end if;
+  if v_state is distinct from '42501' then
+    raise exception 'FAIL 37b: yazılamayan "Sorunlu" işareti 42501 ile reddedilmeliydi, gelen kod: %', v_state;
+  end if;
+  select count(*) into n from guests where id = g37 and is_problematic = false;
+  if n <> 1 then
+    raise exception 'FAIL 37b: reddedilen işaret yine de yazılmış';
+  end if;
+  select count(*) into n from guests
+   where id = g_bornova and is_problematic and problematic_note = 'Smoke 147 isaret';
+  if ok_own is distinct from true or n <> 1 then
+    raise exception 'FAIL 37b (kontrol): Yönetici Bornova KENDİ bölgesinin misafirini artık işaretleyemiyor';
+  end if;
+
+  -- Olmayan bir misafir de sessizce "başarılı" dönmez.
+  perform pg_temp.login(u_admin);
+  ok := false;
+  begin
+    perform set_guest_problematic(gen_random_uuid(), true, null);
+    ok := true;
+  exception when insufficient_privilege then null;
+  end;
+  perform pg_temp.logout();
+  if ok then
+    raise exception 'FAIL 37b: var olmayan misafir için "Sorunlu" işareti başarılı döndü';
+  end if;
+
+  -- (c) find_guest_by_identity — rezervasyon açan yedi rol (dört auth_role).
+  for i in 1..7 loop
+    v_uid := (array[u_admin, u_manager, u_reception, u_personel, u_pbornova, u_ybornova, u_teknik])[i];
+    v_who := (array['Yönetici', 'Alt Yönetici', 'Resepsiyon', 'Personel',
+                    'Personel Bornova', 'Yönetici Bornova', 'Teknik Personel'])[i];
+
+    perform pg_temp.login(v_uid);
+    begin
+      select count(*), (array_agg(f.id))[1], (array_agg(f.full_name))[1],
+             (array_agg(f.phone))[1], (array_agg(f.matched))[1]
+        into n, v_fid, v_fname, v_fphone, v_fmatch
+        from find_guest_by_identity(v_tc_g) f;
+    exception when others then
+      raise exception 'FAIL 37c: % kimlik numarasıyla misafir ARAYAMADI: % (%)', v_who, sqlerrm, sqlstate;
+    end;
+    perform pg_temp.logout();
+
+    if n <> 1 or v_fid is distinct from g37
+       or v_fname is distinct from 'Smoke 147 Misafir'
+       or v_fphone is distinct from '5550000147'
+       or v_fmatch is distinct from 'tc' then
+      raise exception 'FAIL 37c: % — arama mevcut misafiri döndürmedi (% satır; id %, ad %, tel %, alan %)',
+        v_who, n, v_fid, v_fname, v_fphone, v_fmatch;
+    end if;
+  end loop;
+
+  -- Yedi arama = yedi denetim kaydı, her biri arayanın adına.
+  select count(*), count(distinct user_id) into n, n2 from audit_log
+   where action = 'GUEST_IDENTITY_LOOKUP' and entity_type = 'guest' and entity_id = g37
+     and metadata ->> 'guest_name' = 'Smoke 147 Misafir'
+     and metadata ->> 'matched' = 'tc';
+  if n <> 7 or n2 <> 7 then
+    raise exception 'FAIL 37c: her eşleşme arayanın adına bir denetim kaydı yazmalıydı (7 kayıt / 7 kullanıcı); bulunan % / %', n, n2;
+  end if;
+
+  perform pg_temp.login(u_personel);
+  -- Boşluk / tire ile yazılan aynı TC de bulunur (create_guest ile aynı normalizasyon).
+  select count(*) into n
+    from find_guest_by_identity(' ' || substr(v_tc_g, 1, 3) || ' ' || substr(v_tc_g, 4, 4) || '-' || substr(v_tc_g, 8, 4)) f
+   where f.id = g37;
+  if n <> 1 then
+    raise exception 'FAIL 37c: boşluk / tire ile yazılan TC bulunamadı';
+  end if;
+  -- Pasaport: küçük harf + boşlukla da.
+  select count(*), (array_agg(f.matched))[1] into n, v_fmatch
+    from find_guest_by_identity(null, '  ' || lower(v_pp_g) || ' ') f
+   where f.id = g37_pp;
+  if n <> 1 or v_fmatch is distinct from 'passport' then
+    raise exception 'FAIL 37c: pasaport numarasıyla arama misafiri döndürmedi (% satır, alan %)', n, v_fmatch;
+  end if;
+  -- İki numara birlikte: ikisinin sahibi de döner.
+  select count(*) into n from find_guest_by_identity(v_tc_g, v_pp_g) f
+   where f.id in (g37, g37_pp);
+  if n <> 2 then
+    raise exception 'FAIL 37c: TC + pasaport birlikte arandığında 2 misafir bekleniyordu, gelen %', n;
+  end if;
+
+  -- Iskalar: hiçbir satır, hiçbir kayıt.
+  select count(*) into n from find_guest_by_identity(v_tc_miss) f;
+  if n <> 0 then raise exception 'FAIL 37c: olmayan bir TC için % satır döndü', n; end if;
+  select count(*) into n from find_guest_by_identity(substr(v_tc_g, 1, 10)) f;
+  if n <> 0 then raise exception 'FAIL 37c: EKSİK (10 haneli) TC için % satır döndü', n; end if;
+  select count(*) into n from find_guest_by_identity(v_tc_g || '1') f;
+  if n <> 0 then raise exception 'FAIL 37c: FAZLA (12 haneli) TC için % satır döndü', n; end if;
+  select count(*) into n from find_guest_by_identity(null, '---') f;
+  if n <> 0 then raise exception 'FAIL 37c: harf / rakam içermeyen pasaport için % satır döndü', n; end if;
+  select count(*) into n from find_guest_by_identity('', '') f;
+  if n <> 0 then raise exception 'FAIL 37c: boş arama % satır döndü', n; end if;
+  select count(*) into n from find_guest_by_identity() f;
+  if n <> 0 then raise exception 'FAIL 37c: parametresiz arama % satır döndü', n; end if;
+  -- 11 haneden kısa bir numara, bir misafirde GERÇEKTEN kayıtlı olsa bile
+  -- aranmaz: eksik numarayla yoklama yapılamaz. (Formlar 11 haneyi zorunlu
+  -- tutar; böyle bir kayıt ancak eski veride olabilir.)
+  select count(*) into n from find_guest_by_identity(v_tc_short) f;
+  if n <> 0 then raise exception 'FAIL 37c: 10 haneli kayıtlı bir numara ile arama % satır döndü — eksik numara aranmamalı', n; end if;
+  perform pg_temp.logout();
+
+  -- g37: 7 + boşluklu TC + birlikte arama = 9; g37_pp: pasaport + birlikte = 2.
+  select count(*) into n from audit_log
+   where action = 'GUEST_IDENTITY_LOOKUP' and entity_id = g37;
+  select count(*) into n2 from audit_log
+   where action = 'GUEST_IDENTITY_LOOKUP' and entity_id = g37_pp
+     and metadata ->> 'matched' = 'passport';
+  if n <> 9 or n2 <> 2 then
+    raise exception 'FAIL 37c: denetim kayıtları eşleşmelerle birebir olmalı (g37: 9, g37_pp: 2); bulunan % ve % — eşleşme atlanmamalı', n, n2;
+  end if;
+  -- Iskalar hiçbir kayıt yazmaz. Personel'in (bu testin kullanıcısı) yazdığı
+  -- kayıtlar: döngüde 1 + boşluklu TC 1 + pasaport 1 + birlikte 2 = 5.
+  select count(*) into n from audit_log
+   where action = 'GUEST_IDENTITY_LOOKUP' and user_id = u_personel;
+  if n <> 5 then
+    raise exception 'FAIL 37c: bulunamayan numara denetim kaydı yazdı (Personel adına % kayıt, 5 beklenirken)', n;
+  end if;
+
+  -- Rezervasyon açmayan roller reddedilir, kayıt yazılmaz.
+  for i in 1..2 loop
+    v_uid := (array[u_house, u_pending])[i];
+    v_who := (array['Temizlik', 'Onay Bekliyor'])[i];
+
+    perform pg_temp.login(v_uid);
+    ok := false;
+    v_state := null;
+    begin
+      perform 1 from find_guest_by_identity(v_tc_g);
+      ok := true;
+    exception when others then v_state := sqlstate;
+    end;
+    perform pg_temp.logout();
+
+    if ok or v_state is distinct from '42501' then
+      raise exception 'FAIL 37c: % kimlik numarasıyla misafir ARAYABİLDİ ya da beklenmeyen kodla reddedildi (kod %)', v_who, v_state;
+    end if;
+  end loop;
+  select count(*) into n from audit_log
+   where action = 'GUEST_IDENTITY_LOOKUP' and entity_id = g37;
+  if n <> 9 then
+    raise exception 'FAIL 37c: reddedilen arama denetim kaydı yazdı (% kayıt, 9 beklenirken)', n;
+  end if;
+
+  if has_function_privilege('anon', 'public.find_guest_by_identity(text,text)', 'EXECUTE') then
+    raise exception 'FAIL 37c: find_guest_by_identity oturum açmamış istemciye (anon) açık';
+  end if;
+  if not has_function_privilege('authenticated', 'public.find_guest_by_identity(text,text)', 'EXECUTE') then
+    raise exception 'FAIL 37c: find_guest_by_identity oturum açmış kullanıcıya kapalı';
+  end if;
+
+  -- Eski çift kayıtlar yerinde bırakıldı (PASS 33): aynı TC'yi taşıyan HER
+  -- kayıt dönmeli, yoksa personel yanlış olanı seçmek zorunda kalır. 143
+  -- uygulanmışsa bu durum veritabanında oluşamaz ve adım atlanır.
+  if not exists (
+    select 1 from pg_index i join pg_class c on c.oid = i.indexrelid
+     where c.relname = 'guests_tc_kimlik_unique' and i.indisunique
+  ) then
+    insert into guests (full_name, tc_kimlik_encrypted, tc_kimlik_hash)
+    values ('Smoke 147 Eski Cift', encrypt_sensitive(v_tc_g), tc_fingerprint(v_tc_g))
+    returning id into g37_dup;
+
+    perform pg_temp.login(u_personel);
+    select count(*) into n from find_guest_by_identity(v_tc_g) f
+     where f.id in (g37, g37_dup);
+    perform pg_temp.logout();
+    if n <> 2 then
+      raise exception 'FAIL 37c: aynı TC''yi taşıyan iki kayıttan yalnızca % tanesi döndü', n;
+    end if;
+  end if;
+
+  -- (d) Ret hâlâ yerinde, kimsenin adını vermiyor ve HG409 ile geliyor —
+  --     oluşturma / pasaport, düzenleme / TC, düzenleme / pasaport.
+  --     (Oluşturma / TC: PASS 35c.)
+  for i in 1..3 loop
+    v_who := (array['oluşturma / pasaport', 'düzenleme / TC', 'düzenleme / pasaport'])[i];
+
+    perform pg_temp.login((array[u_pbornova, u_admin, u_admin])[i]);
+    ok := false;
+    v_msg := null;
+    v_state := null;
+    begin
+      if i = 1 then
+        perform create_guest('Smoke 147 Tekrar', null, v_pp_g);
+      elsif i = 2 then
+        perform update_guest(g37_pp, 'Smoke 147 Pasaport', v_tc_g);
+      else
+        perform update_guest(g37, 'Smoke 147 Misafir', null, v_pp_g);
+      end if;
+      ok := true;
+    exception when others then
+      v_msg := sqlerrm;
+      v_state := sqlstate;
+    end;
+    perform pg_temp.logout();
+
+    if ok then
+      raise exception 'FAIL 37d: % — aynı kimlik numarası ikinci bir misafire YAZILABİLDİ', v_who;
+    end if;
+    if v_state is distinct from 'HG409' then
+      raise exception 'FAIL 37d: % — ret HG409 koduyla gelmeli, gelen: % (%)', v_who, v_state, v_msg;
+    end if;
+    if v_msg like '%Smoke 147%' or v_msg like '%görünmüyor%' then
+      raise exception 'FAIL 37d: % — ret mesajı misafirin adını veriyor ya da eski çıkmaz metnini taşıyor: %', v_who, v_msg;
+    end if;
+  end loop;
+
+  raise notice 'PASS 37: ek misafir eklenir, yazılamayan "Sorunlu" işareti hata verir, kimlik araması denetim kaydı yazar, ret kimseyi adlandırmaz';
+
+  -- ═══════════════════════════════════════════════════════════════════════
+  -- 38) 148 — bildirim anahtarları cihaz başına.
+  --       push_subscriptions.muted_events: NULL = bu cihazın henüz kendi
+  --       listesi yok (hesabın eski anahtarlarını izler); dizi = bu cihazda
+  --       kapatılan olayların TAM listesi.
+  --       (a) yeni abonelik NULL listeyle doğar;
+  --       (b) kullanıcı KENDİ cihazının listesini yazar ve geri okur; boş
+  --           liste NULL değildir ("her şey açık" ≠ "henüz listesi yok");
+  --       (c) başkasının cihazı: listesini değiştiremez, satırını silemez,
+  --           göremez. Yazma denemeleri görme kontrolünden ÖNCE gelir:
+  --           Postgres WHERE'li UPDATE / DELETE'e SELECT politikasını da
+  --           uygular, yani sırası ters olsaydı yazma kontrolleri tek başına
+  --           hiçbir zaman tetiklenemezdi;
+  --       (d) liste en çok 50 öğe alır;
+  --       (e) Çıkış Yap'ın yaptığı: kullanıcı kendi cihazının satırını siler.
+  --
+  --     Yalnızca testin KENDİ iki satırına dokunur (rastgele uç noktalar).
+  --     login() blokların DIŞINDA (PASS 34f notu).
+  -- ═══════════════════════════════════════════════════════════════════════
+  perform pg_temp.logout();
+
+  v_ep_mgr := 'https://smoke.invalid/push/' || gen_random_uuid()::text;
+  v_ep_adm := 'https://smoke.invalid/push/' || gen_random_uuid()::text;
+  insert into push_subscriptions (user_id, endpoint, p256dh, auth)
+  values (u_manager, v_ep_mgr, 'smoke-p256dh', 'smoke-auth'),
+         (u_admin,   v_ep_adm, 'smoke-p256dh', 'smoke-auth');
+
+  -- (a) yeni abonelik: kendi listesi yok
+  select count(*) into n from push_subscriptions
+   where endpoint in (v_ep_mgr, v_ep_adm) and muted_events is null;
+  if n <> 2 then
+    raise exception 'FAIL 38a: yeni abonelik NULL listeyle doğmalı (% / 2)', n;
+  end if;
+
+  -- (b) kendi cihazı
+  perform pg_temp.login(u_manager);
+
+  update push_subscriptions
+     set muted_events = array['new_reservation', 'new_issue']
+   where endpoint = v_ep_mgr;
+  get diagnostics n = row_count;
+  if n <> 1 then
+    raise exception 'FAIL 38b: kullanıcı kendi cihazının listesini yazamadı (% satır)', n;
+  end if;
+  select muted_events into v_muted from push_subscriptions where endpoint = v_ep_mgr;
+  if v_muted is distinct from array['new_reservation', 'new_issue'] then
+    raise exception 'FAIL 38b: yazılan liste geri okunamadı (%)', v_muted;
+  end if;
+
+  update push_subscriptions set muted_events = '{}' where endpoint = v_ep_mgr;
+  select muted_events into v_muted from push_subscriptions where endpoint = v_ep_mgr;
+  if v_muted is null or cardinality(v_muted) <> 0 then
+    raise exception 'FAIL 38b: boş liste boş liste olarak kalmadı (%)', v_muted;
+  end if;
+
+  -- (c) başkasının cihazı: önce yazma denemeleri, sonra görme
+  update push_subscriptions set muted_events = array['new_issue'] where endpoint = v_ep_adm;
+  get diagnostics n = row_count;
+  if n <> 0 then
+    raise exception 'FAIL 38c: kullanıcı başkasının cihaz listesini DEĞİŞTİREBİLDİ';
+  end if;
+  delete from push_subscriptions where endpoint = v_ep_adm;
+  get diagnostics n = row_count;
+  if n <> 0 then
+    raise exception 'FAIL 38c: kullanıcı başkasının cihaz satırını SİLEBİLDİ';
+  end if;
+  select count(*) into n from push_subscriptions where endpoint = v_ep_adm;
+  if n <> 0 then
+    raise exception 'FAIL 38c: kullanıcı başkasının cihazını GÖRÜYOR';
+  end if;
+
+  -- (d) boyut sınırı: 50 kabul, 51 ret
+  ok := true;
+  begin
+    update push_subscriptions
+       set muted_events = array(select 'e' || g from generate_series(1, 50) as g)
+     where endpoint = v_ep_mgr;
+  exception when check_violation then
+    ok := false;
+  end;
+  if not ok then
+    raise exception 'FAIL 38d: 50 öğeli liste reddedildi (sınır 50 olmalı)';
+  end if;
+  select cardinality(muted_events) into n from push_subscriptions where endpoint = v_ep_mgr;
+  if n is distinct from 50 then
+    raise exception 'FAIL 38d: 50 öğeli liste yazılamadı (%)', n;
+  end if;
+  ok := false;
+  begin
+    update push_subscriptions
+       set muted_events = array(select 'e' || g from generate_series(1, 51) as g)
+     where endpoint = v_ep_mgr;
+  exception when check_violation then
+    ok := true;
+  end;
+  if not ok then
+    raise exception 'FAIL 38d: 51 öğeli liste kabul edildi (boyut sınırı yok)';
+  end if;
+
+  -- (e) Çıkış Yap: kendi cihazının satırı
+  delete from push_subscriptions where endpoint = v_ep_mgr;
+  get diagnostics n = row_count;
+  if n <> 1 then
+    raise exception 'FAIL 38e: kullanıcı kendi cihaz satırını silemedi (% satır)', n;
+  end if;
+
+  perform pg_temp.logout();
+  select count(*) into n from push_subscriptions
+   where endpoint = v_ep_adm and muted_events is null;
+  if n <> 1 then
+    raise exception 'FAIL 38c: başkasının cihazı el değmeden kalmalıydı';
+  end if;
+  select count(*) into n from push_subscriptions where endpoint = v_ep_mgr;
+  if n <> 0 then
+    raise exception 'FAIL 38e: silinen cihaz satırı duruyor';
+  end if;
+
+  raise notice 'PASS 38: bildirim anahtarları cihaz başına — kullanıcı kendi cihazının listesini yazar ve satırını siler, başkasınınkine dokunamaz';
 
   -- ═══════════════════════════════════════════════════════════════════════
   -- SECURITY ASSERTIONS — hardening gaps. These WARN instead of aborting so

@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { softDeleteEntity } from '@/lib/queries/trash';
+import { parseAmount } from '@/lib/amount';
 import type { Database, PaymentMethod } from '@/types/database';
 
 type LedgerRow = Database['public']['Tables']['ledger_entries']['Row'];
@@ -36,11 +37,8 @@ export async function listLedgerForReservation(reservationId: string): Promise<L
   if (error) throw wrapErr(error);
   const rows = (data as unknown as LedgerEntry[]) ?? [];
   for (const row of rows) {
-    const raw: unknown = row.amount;
-    // null and '' are refused explicitly: Number() turns both into 0.
-    const amount =
-      typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-    if (!Number.isFinite(amount)) {
+    // parseAmount refuses null and '' too: Number() turns both into 0.
+    if (Number.isNaN(parseAmount(row.amount))) {
       throw new Error('Cari yüklenemedi: okunamayan bir tutar var.');
     }
   }

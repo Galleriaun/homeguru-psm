@@ -28,7 +28,7 @@ import { translateAuthError } from '@/lib/utils';
  * ownership the recovery link provides — no weaker, so no extra check needed.
  */
 export function ResetPasswordPage() {
-  const { user, loading, signOut } = useAuth();
+  const { user, loading, signOutEverywhere } = useAuth();
   const navigate = useNavigate();
 
   const [password, setPassword] = useState('');
@@ -37,6 +37,7 @@ export function ResetPasswordPage() {
   const [submitting, setSubmitting] = useState(false);
   const [done, setDone] = useState(false);
   const [returning, setReturning] = useState(false);
+  const [returnError, setReturnError] = useState<string | null>(null);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -60,9 +61,19 @@ export function ResetPasswordPage() {
   // After a successful change, never leave the recovery session signed in —
   // send the user back to /login to prove the new password works end to end,
   // same as the change-password confirmation flow this mirrors elsewhere.
+  //
+  // signOutEverywhere(), on purpose: Çıkış Yap ends one device, but a changed
+  // password must end them all — whoever knew the old one is logged out too.
   const handleReturnToLogin = async () => {
     setReturning(true);
-    await signOut();
+    setReturnError(null);
+    try {
+      await signOutEverywhere();
+    } catch (err) {
+      setReturnError(err instanceof Error ? err.message : 'Çıkış yapılamadı.');
+      setReturning(false);
+      return;
+    }
     navigate('/login', { replace: true });
   };
 
@@ -118,6 +129,11 @@ export function ResetPasswordPage() {
           >
             {returning ? 'Yönlendiriliyor…' : 'Giriş Yap'}
           </button>
+          {returnError && (
+            <p className="mt-3 rounded bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-400">
+              {returnError}
+            </p>
+          )}
         </div>
       </div>
     );

@@ -33,7 +33,7 @@ function istanbulTomorrow(): string {
 // Payment badge: none → Ödeme Alınmadı, < total → Kısmi, = total → Ödeme
 // Alındı, > total → Fazladan. State + colours live in @/lib/paymentStatus so
 // this page's badges/filters and the Takvim bar lines stay identical.
-function paymentBadge(paid: number, total: number) {
+function paymentBadge(paid: number, total: unknown) {
   // null when the figures are unreadable — no badge rather than a guessed one.
   const state = paymentState(paid, total);
   return state ? PAYMENT_META[state] : null;
@@ -207,7 +207,7 @@ export function ReservationsListPage() {
       return searched.filter(
         (r) =>
           r.status !== 'cancelled' &&
-          paymentState(paidMap.get(r.id) ?? 0, Number(r.total_amount)) === want,
+          paymentState(paidMap.get(r.id) ?? 0, r.total_amount) === want,
       );
     }
     return searched.filter((r) => r.status === filter);
@@ -645,7 +645,7 @@ function ReservationRows({
                       filters; showing nothing beats showing a wrong figure. */}
                   {paidLoaded &&
                     (() => {
-                      const badge = paymentBadge(paidMap.get(r.id) ?? 0, Number(r.total_amount));
+                      const badge = paymentBadge(paidMap.get(r.id) ?? 0, r.total_amount);
                       return badge ? <span className={badge.className}>{badge.label}</span> : null;
                     })()}
                 </span>

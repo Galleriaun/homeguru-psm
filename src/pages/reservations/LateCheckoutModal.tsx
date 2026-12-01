@@ -19,9 +19,9 @@ interface Props {
     late_checkout_hours: number | null;
   };
   onClose: () => void;
-  /** Called after a successful save with the new offset, and the status the
-      stay was set back to — null when its status did not change. */
-  onUpdated: (next: number, status: ReservationStatus | null) => void;
+  /** Called after a successful save with the offset and the status the
+      DATABASE returned for the stay. */
+  onUpdated: (next: number, status: ReservationStatus) => void;
 }
 
 const REOPENED_LABEL: Partial<Record<ReservationStatus, string>> = {
@@ -38,13 +38,18 @@ const OPTIONS: number[] = [0, 1, 2, 3, 4];
  * RLS already lets the same roles that can edit a reservation update it.
  *
  * If the stay is already "Tamamlandı" and the later checkout is still ahead,
- * the guest is still in the room: the same save sets the stay back to "Aktif"
- * (statusAfterEndMoved — the rule Uzat and Düzenle follow). The job then
- * completes it at the new hour.
+ * the guest is still in the room: the stay becomes "Aktif" again and the job
+ * completes it at the new hour. The DATABASE does that (trigger
+ * reservations_status_bookkeeping, migration 146) — this dialog sends only the
+ * hours. `stay` is the detail page's cached reservation and may be stale (page
+ * opened before the 11:02 auto-complete), so a status decided here was wrong in
+ * exactly the case that matters. The line shown below is a preview
+ * (statusAfterEndMoved); what the page displays afterwards is the status of
+ * the row the save returned.
  */
 export function LateCheckoutModal({ reservationId, current, stay, onClose, onUpdated }: Props) {
   const [selected, setSelected] = useState<number>(current);
-  // One clock for the line shown below and for the save, so they cannot differ.
+  // The clock for the preview line below. The save does not use it.
   const [openedAt] = useState(() => Date.now());
   const newStatus = statusAfterEndMoved(stay, { ...stay, late_checkout_hours: selected }, openedAt);
   const [saving, setSaving] = useState(false);
@@ -62,14 +67,9 @@ export function LateCheckoutModal({ reservationId, current, stay, onClose, onUpd
     setSaving(true);
     setError(null);
     try {
-      // One UPDATE: the hours and the status change together or not at all.
-      await updateReservation(
-        reservationId,
-        newStatus === null
-          ? { late_checkout_hours: selected }
-          : { late_checkout_hours: selected, status: newStatus },
-      );
-      onUpdated(selected, newStatus);
+      // ⚠ Only the hours are sent — never a status (see the comment above).
+      const saved = await updateReservation(reservationId, { late_checkout_hours: selected });
+      onUpdated(saved.late_checkout_hours ?? selected, saved.status);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Kaydedilemedi');
       setSaving(false);

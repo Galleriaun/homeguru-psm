@@ -46,6 +46,7 @@ import { ProblematicFlagModal } from '@/pages/guests/ProblematicFlagModal';
 import { formatDate, formatTRY, checkoutTimeLabel, tPaymentMethods, toTelHref } from '@/lib/utils';
 import { exportRowsToCsv } from '@/lib/csvExport';
 import { resolveKatalogLink } from '@/lib/gallery';
+import { backStep } from '@/lib/backNav';
 
 type Reservation = Database['public']['Tables']['reservations']['Row'];
 
@@ -71,7 +72,11 @@ export function ReservationDetailPage() {
   // notification link…) rather than always dumping them on the list.
   // location.key === 'default' means they landed here directly (deep link /
   // refresh) with no in-app history → fall back to the reservations list.
-  const goBack = () => (location.key === 'default' ? navigate('/reservations') : navigate(-1));
+  const goBack = () => {
+    const step = backStep(location.key, '/reservations');
+    if (step.kind === 'back') navigate(-1);
+    else navigate(step.to);
+  };
 
   const [reservation, setReservation] = useState<Reservation | null>(null);
   const [property, setProperty] = useState<Property | null>(null);
@@ -470,7 +475,7 @@ export function ReservationDetailPage() {
             </Button>
           )}
           {canEdit && !isCancelled && (
-            <Link to={`/reservations/${reservation.id}/edit`}>
+            <Link to={`/reservations/${reservation.id}/edit`} state={{ fromDetail: true }}>
               <Button variant="secondary" size="sm">
                 Düzenle
               </Button>
@@ -658,11 +663,11 @@ export function ReservationDetailPage() {
           current={reservation.late_checkout_hours ?? 0}
           stay={reservation}
           onClose={() => setShowLateCheckout(false)}
-          onUpdated={(next, reopened) => {
+          onUpdated={(next, savedStatus) => {
+            // The status the database returned: it reopens a "Tamamlandı" stay
+            // itself when the later checkout is still ahead (146).
             setReservation((prev) =>
-              prev
-                ? { ...prev, late_checkout_hours: next, status: reopened ?? prev.status }
-                : prev,
+              prev ? { ...prev, late_checkout_hours: next, status: savedStatus } : prev,
             );
             setShowLateCheckout(false);
           }}

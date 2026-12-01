@@ -1,21 +1,24 @@
 import { supabase } from '@/lib/supabase';
 import { istanbulToday } from '@/lib/utils';
 import { listAllUnits } from '@/lib/queries/units';
-import { listAllTasks, listStaysForCleaning, latestPerUnit } from '@/lib/queries/housekeeping';
+import { loadCleaningSnapshot } from '@/lib/queries/housekeeping';
 import { cleaningStateByUnit } from '@/lib/cleaningState';
 
 /**
  * Compact counts that the Panel renders as today's-at-a-glance tiles.
  * Each value is RLS-filtered server-side, so a RECEPTION user in property X
  * automatically sees only their own branch's numbers.
+ *
+ * null = this count could NOT be loaded. It is not zero: the tile shows "—".
+ * The Panel used to show 0 here, so a failed load read "0 Kirli Daire".
  */
 export interface DashboardCounts {
-  checkInsToday: number;
-  checkOutsToday: number;
-  activeNow: number;
-  pendingPayments: number;
-  openIssues: number;
-  dirtyUnits: number;
+  checkInsToday: number | null;
+  checkOutsToday: number | null;
+  activeNow: number | null;
+  pendingPayments: number | null;
+  openIssues: number | null;
+  dirtyUnits: number | null;
 }
 
 function addDaysStr(dateStr: string, days: number): string {
@@ -25,10 +28,11 @@ function addDaysStr(dateStr: string, days: number): string {
 }
 
 /**
- * Fire five small count queries in parallel. RLS does the per-branch filtering
+ * Fire the count queries in parallel. RLS does the per-branch filtering
  * server-side, so each user automatically gets numbers for what they can see.
- * Any single query that errors falls back to 0 rather than blowing up the
- * whole dashboard (a missing kasa permission shouldn't hide today's check-ins).
+ * A query that errors makes ITS count null rather than blowing up the whole
+ * dashboard (a missing kasa permission shouldn't hide today's check-ins) — and
+ * rather than pretending the answer is 0.
  */
 export async function loadDashboardCounts(): Promise<DashboardCounts> {
   const today = istanbulToday();
@@ -36,37 +40,36 @@ export async function loadDashboardCounts(): Promise<DashboardCounts> {
   const todayISO = new Date(`${today}T00:00:00Z`).toISOString();
   const tomorrowISO = new Date(`${tomorrow}T00:00:00Z`).toISOString();
 
-  const countOr0 = async (
+  const countOrNull = async (
     p: PromiseLike<{ count: number | null; error: unknown }>,
-  ): Promise<number> => {
+  ): Promise<number | null> => {
     try {
       const { count, error } = await p;
-      if (error) return 0;
-      return count ?? 0;
+      // No error but no count either is still "not known".
+      if (error || typeof count !== 'number') return null;
+      return count;
     } catch {
-      return 0;
+      return null;
     }
   };
 
   // Dirty units, by the same rule as the Temizlik page (cleaningState.ts): the
-  // latest cleaning mark, unless a stay on the unit has ended since. Units with
-  // no history default to DIRTY.
-  const dirtyUnitsCount = async (): Promise<number> => {
+  // latest cleaning mark, unless a stay on the unit has ended since — judged at
+  // the SERVER's clock, which comes with the snapshot. Units with no history
+  // default to DIRTY. One small call (cleaning_snapshot, migration 146) instead
+  // of the whole cleaning history plus 90 days of reservations.
+  const dirtyUnitsCount = async (): Promise<number | null> => {
     try {
-      const [units, tasks, stays] = await Promise.all([
-        listAllUnits(),
-        listAllTasks(),
-        listStaysForCleaning(),
-      ]);
+      const [units, snapshot] = await Promise.all([listAllUnits(), loadCleaningSnapshot()]);
       const states = cleaningStateByUnit(
         units.map((u) => u.id),
-        latestPerUnit(tasks),
-        stays,
-        Date.now(),
+        snapshot.marks,
+        snapshot.stays,
+        snapshot.serverNow,
       );
       return units.filter((u) => states.get(u.id)?.status === 'DIRTY').length;
     } catch {
-      return 0;
+      return null;
     }
   };
 
@@ -78,7 +81,7 @@ export async function loadDashboardCounts(): Promise<DashboardCounts> {
     openIssues,
     dirtyUnits,
   ] = await Promise.all([
-      countOr0(
+      countOrNull(
         supabase
           .from('reservations')
           .select('id', { count: 'exact', head: true })
@@ -86,7 +89,7 @@ export async function loadDashboardCounts(): Promise<DashboardCounts> {
           .lt('stay_start', tomorrowISO)
           .neq('status', 'cancelled'),
       ),
-      countOr0(
+      countOrNull(
         supabase
           .from('reservations')
           .select('id', { count: 'exact', head: true })
@@ -94,24 +97,24 @@ export async function loadDashboardCounts(): Promise<DashboardCounts> {
           .lt('stay_end', tomorrowISO)
           .neq('status', 'cancelled'),
       ),
-      // "Şu an Aktif" — trust the status alone. The hourly auto-complete
-      // cron flips active → completed when the actual end-time passes, so
-      // counting status='active' captures both overnight + day-use stays
-      // currently in progress. The previous UTC-midnight date filter missed
-      // day-use rows (stay_start at 14:00 Istanbul > midnight UTC = todayISO).
-      countOr0(
+      // "Şu an Aktif" — trust the status alone. The auto-complete job flips
+      // active → completed when the actual end-time passes, so counting
+      // status='active' captures both overnight + day-use stays currently in
+      // progress. The previous UTC-midnight date filter missed day-use rows
+      // (stay_start at 14:00 Istanbul > midnight UTC = todayISO).
+      countOrNull(
         supabase
           .from('reservations')
           .select('id', { count: 'exact', head: true })
           .eq('status', 'active'),
       ),
-      countOr0(
+      countOrNull(
         supabase
           .from('payment_collections')
           .select('id', { count: 'exact', head: true })
           .eq('status', 'UNCONFIRMED'),
       ),
-      countOr0(
+      countOrNull(
         supabase
           .from('housekeeping_issues')
           .select('id', { count: 'exact', head: true })

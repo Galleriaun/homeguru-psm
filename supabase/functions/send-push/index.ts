@@ -19,11 +19,19 @@
 //
 // What it does:
 //   1. Resolve recipients from user_ids + roles (deduped).
-//   2. Filter out recipients who opted out of this event_type (migration 052).
-//   3. Insert an audit row into `notifications` per recipient.
-//   4. Look up active push_subscriptions for those users.
-//   5. Send Web Push to each in parallel via VAPID.
+//   2. Insert a row into `notifications` — the in-app Bildirimler list — for
+//      EVERY recipient. The list shows everything a role receives.
+//   3. Look up the recipients' push_subscriptions (one row per device).
+//   4. Decide per DEVICE whether it gets the pop-up (migration 148):
+//        - the device has its own list (muted_events is an array): it is
+//          skipped when the event is in that list;
+//        - it has none yet (NULL — it has not opened the new app): the
+//          account's old switch in notification_preferences (052) decides.
+//   5. Send Web Push to each remaining device in parallel via VAPID.
 //   6. Delete subscriptions the push service rejects with 404/410 (gone).
+//
+// tests/sendPush.check.mjs loads THIS file and calls the handler below; it is
+// the only automated check on it (supabase/ is outside typecheck and lint).
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import webPush from 'npm:web-push@3.6.7';
@@ -71,6 +79,33 @@ interface SendPushBody {
   data?: Record<string, unknown>;
 }
 
+/** One device: a row of push_subscriptions. */
+interface DeviceRow {
+  id: string;
+  user_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  /** Migration 148. Absent on a database that does not have it yet. */
+  muted_events?: string[] | null;
+}
+
+/**
+ * Whether a device sits this event out (migration 148).
+ *
+ *  - muted_events is an array: the device's OWN, complete list of switched-off
+ *    events. It alone decides — [] means everything is on — and the account
+ *    switch is not consulted.
+ *  - anything else (NULL, or no such column before 148): the device has no
+ *    list of its own yet and follows the account switch, exactly as every
+ *    device did before 148. That keeps a phone still running the old app
+ *    working: its switches write notification_preferences.
+ */
+function isMuted(device: DeviceRow, eventType: string, accountOff: Set<string>): boolean {
+  if (Array.isArray(device.muted_events)) return device.muted_events.includes(eventType);
+  return accountOff.has(device.user_id);
+}
+
 Deno.serve(async (req) => {
   // Layer 1 — the gateway already validated the Bearer is a signed JWT for THIS
   // project, so we only sanity-check the header shape here. This alone is NOT a
@@ -116,34 +151,31 @@ Deno.serve(async (req) => {
       .in('role', payload.roles);
     for (const r of rows ?? []) recipientSet.add(r.user_id);
   }
-  let recipients = [...recipientSet];
+  const recipients = [...recipientSet];
 
   if (recipients.length === 0) {
     return Response.json({ sent: 0, reason: 'no recipients' });
   }
 
-  // Apply per-user opt-outs from notification_preferences. Missing rows mean
-  // "enabled" (default ON), so we only need to subtract users with an explicit
-  // disabled=true row for this event_type.
+  // The account-level switches (migration 052): who has an explicit
+  // enabled=false row for this event. Missing rows mean "enabled". Since 148
+  // this no longer removes anyone from the recipients — it only decides for a
+  // DEVICE that has no list of its own yet (isMuted above).
+  const accountOff = new Set<string>();
   if (payload.event_type) {
     const { data: prefs } = await supabase
       .from('notification_preferences')
       .select('user_id, enabled')
       .eq('event_type', payload.event_type)
       .in('user_id', recipients);
-    const disabled = new Set(
-      (prefs ?? []).filter((p) => p.enabled === false).map((p) => p.user_id),
-    );
-    if (disabled.size > 0) {
-      recipients = recipients.filter((uid) => !disabled.has(uid));
+    for (const p of prefs ?? []) {
+      if (p.enabled === false) accountOff.add(p.user_id);
     }
   }
 
-  if (recipients.length === 0) {
-    return Response.json({ sent: 0, reason: 'all opted out' });
-  }
-
-  // Audit log (one row per recipient).
+  // The Bildirimler list (one row per recipient). Everyone the event is for
+  // gets the row, whatever their switches say: the switches decide what pops
+  // up on a device, not what the list shows (owner decision, 2026-10-07).
   await supabase.from('notifications').insert(
     recipients.map((uid) => ({
       user_id: uid,
@@ -156,10 +188,13 @@ Deno.serve(async (req) => {
     })),
   );
 
-  // Active subscriptions for those users.
+  // The recipients' devices. select('*') on purpose: naming muted_events here
+  // would make this query fail — and stop every push — on a database that does
+  // not have migration 148 yet. Without the column every device simply has no
+  // list of its own.
   const { data: subs, error: subsErr } = await supabase
     .from('push_subscriptions')
-    .select('id, endpoint, p256dh, auth, user_id')
+    .select('*')
     .in('user_id', recipients);
 
   if (subsErr) {
@@ -167,6 +202,17 @@ Deno.serve(async (req) => {
   }
   if (!subs || subs.length === 0) {
     return Response.json({ sent: 0, reason: 'no subscriptions' });
+  }
+
+  // Per device: which of them get the pop-up. A push with no event_type is not
+  // something a switch exists for, so nothing is filtered.
+  const eventType = payload.event_type;
+  const devices = subs as DeviceRow[];
+  const targets = eventType
+    ? devices.filter((device) => !isMuted(device, eventType, accountOff))
+    : devices;
+  if (targets.length === 0) {
+    return Response.json({ sent: 0, reason: 'all muted', muted: devices.length });
   }
 
   // Build the push payload. `tag` collapses repeat notifications of the same
@@ -186,7 +232,7 @@ Deno.serve(async (req) => {
   let successCount = 0;
 
   await Promise.allSettled(
-    subs.map(async (sub) => {
+    targets.map(async (sub) => {
       try {
         await webPush.sendNotification(
           {
@@ -213,7 +259,8 @@ Deno.serve(async (req) => {
 
   return Response.json({
     sent: successCount,
-    total: subs.length,
+    total: targets.length,
+    muted: devices.length - targets.length,
     expired: expiredSubIds.length,
   });
 });

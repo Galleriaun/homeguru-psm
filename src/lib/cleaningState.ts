@@ -22,6 +22,17 @@ import type { HousekeepingStatus, ReservationStatus, StayType } from '@/types/da
  * the ordinary stay, and a guest checked out early by hand still turns the unit
  * "Kirli" on the spot.
  *
+ * "Ended" is the stay's booked checkout — or, for a stay that was completed
+ * EARLIER than that, the moment it was completed (reservations.completed_at,
+ * migration 146). Without that second half a guest who left early dirtied the
+ * unit twice: when staff set "Tamamlandı", and again at the booked checkout,
+ * after the room had been cleaned. See stayEffectiveEnd().
+ *
+ * `now` is the SERVER's clock: the marks carry server time, so judging "ended"
+ * by the device's clock made a fast phone show Kirli early and a "Temiz" tapped
+ * in that gap not stick. cleaning_snapshot() (146) delivers the clock together
+ * with the marks and the stays.
+ *
  * Derived, never stored — like the payment status. tests/cleaningState.check.mjs
  * replays the production cases hour by hour.
  */
@@ -42,6 +53,12 @@ export interface StayForCleaning {
   stay_type: StayType;
   late_checkout_hours: number | null;
   status: ReservationStatus;
+  /**
+   * When the stay was completed (146) — null unless it is "Tamamlandı", and
+   * null for stays completed before 146 or inserted as completed. Those keep
+   * the booked checkout.
+   */
+  completed_at: string | null;
 }
 
 export interface CleaningState {
@@ -64,12 +81,38 @@ const CHECKOUT_OFFSET_HOURS = 8;
 /**
  * The moment (epoch ms) the guest is due out. Day-use: its own end time.
  * NaN when the end date cannot be read.
+ *
+ * This is the BOOKED checkout — what the job, the status rule and the label on
+ * the reservation use. completed_at plays no part in it; for cleaning, use
+ * stayEffectiveEnd().
  */
 export function stayEndsAt(stay: Pick<StayForCleaning, 'stay_end' | 'stay_type' | 'late_checkout_hours'>): number {
   const end = stay.stay_end ? Date.parse(stay.stay_end) : NaN;
   if (Number.isNaN(end)) return NaN;
   if (stay.stay_type === 'DAYUSE') return end;
   return end + (CHECKOUT_OFFSET_HOURS + (stay.late_checkout_hours ?? 0)) * HOUR_MS;
+}
+
+/**
+ * The moment (epoch ms) a stay is over as far as cleaning is concerned: its
+ * booked checkout, or — for a "Tamamlandı" stay — the moment it was completed,
+ * when that is earlier. NaN when the end date cannot be read.
+ *
+ *   - Completed by the job at 11:02 → the 11:00 checkout is earlier: nothing
+ *     moves for the ordinary stay.
+ *   - Completed by hand two days early → over at that moment. The unit is
+ *     cleaned, and the booked checkout two days later no longer dirties it.
+ *
+ * completed_at counts only on a completed stay and only when it can be read;
+ * otherwise the booked checkout stands, exactly as before 146.
+ */
+export function stayEffectiveEnd(
+  stay: Pick<StayForCleaning, 'stay_end' | 'stay_type' | 'late_checkout_hours' | 'status' | 'completed_at'>,
+): number {
+  const booked = stayEndsAt(stay);
+  if (Number.isNaN(booked) || stay.status !== 'completed' || !stay.completed_at) return booked;
+  const completedAt = Date.parse(stay.completed_at);
+  return Number.isNaN(completedAt) ? booked : Math.min(booked, completedAt);
 }
 
 /**
@@ -85,12 +128,31 @@ export function latestEndedStayPerUnit(
   const out = new Map<string, number>();
   for (const stay of stays) {
     if (!stay.unit_id || stay.status === 'cancelled') continue;
-    const endsAt = stayEndsAt(stay);
+    const endsAt = stayEffectiveEnd(stay);
     if (Number.isNaN(endsAt) || endsAt > now) continue;
     const known = out.get(stay.unit_id);
     if (known === undefined || endsAt > known) out.set(stay.unit_id, endsAt);
   }
   return out;
+}
+
+/**
+ * The next moment (epoch ms) after `now` at which a stay ends — i.e. when the
+ * list computed at `now` stops being right — or null when no loaded stay is
+ * still to end. The Temizlik screen re-reads then. Same stays, same end moment
+ * as latestEndedStayPerUnit(): a cancelled stay, a stay without a unit and an
+ * unreadable end never count, and a stay already completed early has nothing
+ * left to wait for.
+ */
+export function nextStayEndAfter(stays: readonly StayForCleaning[], now: number): number | null {
+  let next: number | null = null;
+  for (const stay of stays) {
+    if (!stay.unit_id || stay.status === 'cancelled') continue;
+    const endsAt = stayEffectiveEnd(stay);
+    if (Number.isNaN(endsAt) || endsAt <= now) continue;
+    if (next === null || endsAt < next) next = endsAt;
+  }
+  return next;
 }
 
 /**
@@ -123,6 +185,31 @@ export function cleaningStateByUnit(
   const out = new Map<string, CleaningState>();
   for (const unitId of unitIds) {
     out.set(unitId, cleaningState(latestMarks.get(unitId), ended.get(unitId)));
+  }
+  return out;
+}
+
+/**
+ * The marks to show: the server's latest mark per unit, except where a mark
+ * made on this screen is NEWER than the server's for that unit.
+ *
+ * The Temizlik screen re-reads its list by itself. A re-read sent before the
+ * cleaner tapped "Temiz" can arrive after it, without that tap in it; applied
+ * as it is, the unit would jump back to Kirli until the next re-read. Once the
+ * server's list contains the tap (same moment) or something newer, the server's
+ * row is used again. A mark whose time cannot be read is never "newer".
+ */
+export function mergeLatestMarks<M extends CleaningMark>(
+  fromServer: ReadonlyMap<string, M>,
+  madeHere: ReadonlyMap<string, M>,
+): Map<string, M> {
+  const out = new Map(fromServer);
+  for (const [unitId, local] of madeHere) {
+    const localAt = Date.parse(local.updated_at);
+    if (Number.isNaN(localAt)) continue;
+    const server = out.get(unitId);
+    const serverAt = server ? Date.parse(server.updated_at) : NaN;
+    if (!server || Number.isNaN(serverAt) || localAt > serverAt) out.set(unitId, local);
   }
   return out;
 }

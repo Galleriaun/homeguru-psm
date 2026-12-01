@@ -12,10 +12,18 @@ export function PendingApprovalPage() {
   const { profile, signOut } = useAuth();
   const navigate = useNavigate();
   const [signingOut, setSigningOut] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSignOut = async () => {
     setSigningOut(true);
-    await signOut();
+    setError(null);
+    try {
+      await signOut();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Çıkış yapılamadı.');
+      setSigningOut(false);
+      return;
+    }
     navigate('/login', { replace: true });
   };
 
@@ -45,6 +53,12 @@ export function PendingApprovalPage() {
         >
           {signingOut ? 'Çıkış yapılıyor…' : 'Çıkış Yap'}
         </button>
+
+        {error && (
+          <p className="mt-3 rounded bg-red-50 px-3 py-2 text-left text-sm text-red-700 dark:bg-red-950/50 dark:text-red-400">
+            {error}
+          </p>
+        )}
       </div>
     </div>
   );

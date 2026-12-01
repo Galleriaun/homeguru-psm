@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate, useParams, useSearchParams, Link } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams, Link } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { listProperties, type Property } from '@/lib/queries/properties';
 import { listUnitsForProperty, type Unit } from '@/lib/queries/units';
@@ -16,12 +16,17 @@ import { Card } from '@/components/ui/Card';
 import { DateInput } from '@/components/ui/DateInput';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { Select } from '@/components/ui/Select';
-import { formatTRY, istanbulToday } from '@/lib/utils';
-import { defaultStatusForNewStay, statusAfterEndMoved } from '@/lib/reservationStatus';
+import { formatTRY, istanbulDateOf, istanbulToday } from '@/lib/utils';
+import {
+  defaultStatusForNewStay,
+  statusAfterEndMoved,
+  statusForEditSave,
+} from '@/lib/reservationStatus';
 import { QuickAddGuestModal } from '@/components/QuickAddGuestModal';
 import { CompanionModal } from '@/pages/guests/CompanionModal';
 import { markPendingImported } from '@/lib/queries/google_calendar';
 import { supabase } from '@/lib/supabase';
+import { afterEditSave, backStep, reservationFormFallback } from '@/lib/backNav';
 
 const STATUS_OPTIONS: { value: ReservationStatus; label: string }[] = [
   { value: 'pending', label: 'Beklemede' },
@@ -57,8 +62,7 @@ function daysBetween(start: string, end: string): number {
  */
 function toIstanbulDateAndTime(iso: string): { date: string; time: string } {
   const shifted = new Date(new Date(iso).getTime() + 3 * 60 * 60 * 1000);
-  const s = shifted.toISOString();
-  return { date: s.slice(0, 10), time: s.slice(11, 16) };
+  return { date: istanbulDateOf(iso), time: shifted.toISOString().slice(11, 16) };
 }
 
 /**
@@ -125,6 +129,7 @@ export function ReservationFormPage() {
   const { id } = useParams<{ id: string }>();
   const isEdit = Boolean(id);
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const { user, profile } = useAuth();
   /**
@@ -233,16 +238,19 @@ export function ReservationFormPage() {
       the "(N gece özel fiyat)" hint next to the total. */
   const [overrideNightsCount, setOverrideNightsCount] = useState(0);
 
-  // Where "← Geri" / "İptal" should return to. When editing, go back to the
-  // reservation. When creating, honour a ?from= param (e.g. the calendar) so
-  // the user lands back where they started — falling back to the list.
-  const fromParam = searchParams.get('from');
-  const backTo =
-    isEdit && id
-      ? `/reservations/${id}`
-      : fromParam && fromParam.startsWith('/')
-        ? fromParam
-        : '/reservations';
+  // "← Geri" / "İptal" step back to the page the user came from (Detay, Takvim,
+  // Liste, Müsaitlik…). They must not LINK to the Detay: its own "← Geri" steps
+  // back too, and would land here again. Only a form opened directly (no in-app
+  // history) goes to a fixed page — the reservation when editing, else ?from=,
+  // else the list.
+  const goBack = () => {
+    const step = backStep(
+      location.key,
+      reservationFormFallback({ isEdit, id, from: searchParams.get('from') }),
+    );
+    if (step.kind === 'back') navigate(-1);
+    else navigate(step.to);
+  };
 
   // Load initial data: properties + guests (+ existing reservation if editing)
   useEffect(() => {
@@ -463,9 +471,10 @@ export function ReservationFormPage() {
   // "Tamamlandı" stay whose end this edit moves LATER, to a moment still ahead.
   // The guest is staying on, so the stay is running again — left completed it
   // would not block another booking on the unit, and the job would never
-  // complete it (see statusAfterEndMoved). The Durum field shows the result
-  // before saving, the operator can still overrule it there, and putting the
-  // dates back puts the status back.
+  // complete it (see statusAfterEndMoved). The Durum field shows that result
+  // before saving, and putting the dates back puts the status back. Choosing
+  // "Tamamlandı" again by hand for that same edit is refused on save
+  // (statusForEditSave): the database would reopen the stay anyway (146).
   useEffect(() => {
     if (!isEdit || statusEdited || !loadedStay || loadedStay.status !== 'completed') return;
     const range = stayRangeOf({ stayType, checkin, checkout, checkinTime, startTime, endTime });
@@ -522,6 +531,32 @@ export function ReservationFormPage() {
       const effectiveAutoDebit = stayType === 'DAYUSE' ? false : autoDebit;
 
       if (isEdit && id) {
+        // The status travels only when the operator changed it. This form was
+        // loaded a while ago: the job may have completed the stay since, and
+        // sending the Durum field as loaded would write "Aktif" back over it.
+        // When nothing is sent the database keeps its own status, and reopens
+        // the stay itself if the end was moved later (migration 146).
+        // (No loadedStay = the stored dates could not be read when the form
+        // opened; then there is nothing to compare with, and the status is sent
+        // as it always was.)
+        const decision = loadedStay
+          ? statusForEditSave(
+              loadedStay,
+              {
+                status,
+                stay_end,
+                stay_type: stayType,
+                late_checkout_hours: loadedStay.late_checkout_hours,
+              },
+              Date.now(),
+            )
+          : ({ ok: true, status } as const);
+        if (!decision.ok) {
+          setError(decision.message);
+          setSaving(false);
+          return;
+        }
+
         await updateReservation(id, {
           property_id: propertyId,
           unit_id: unitId,
@@ -532,10 +567,14 @@ export function ReservationFormPage() {
           total_amount: totalAmount,
           deposit,
           auto_debit: effectiveAutoDebit,
-          status,
+          ...(decision.status !== undefined ? { status: decision.status } : {}),
           note: note.trim() || null,
         });
-        navigate(`/reservations/${id}`, { replace: true });
+        // Opened from the Detay → step back to it (it reloads on return);
+        // otherwise this page is replaced by the Detay.
+        const step = afterEditSave(location.key, location.state, id);
+        if (step.kind === 'back') navigate(-1);
+        else navigate(step.to, { replace: true });
       } else {
         // If we arrived here from the Beklemede-Google queue, lift the
         // google_event_id off the pending row so the new reservation links
@@ -588,12 +627,13 @@ export function ReservationFormPage() {
 
   return (
     <div className="mx-auto max-w-lg space-y-4">
-      <Link
-        to={backTo}
+      <button
+        type="button"
+        onClick={goBack}
         className="inline-block text-sm text-emerald-600 hover:underline dark:text-emerald-500"
       >
         ← Geri
-      </Link>
+      </button>
       <h1 className="text-2xl font-semibold text-stone-900 dark:text-stone-100">
         {isEdit ? 'Rezervasyon Düzenle' : 'Yeni Rezervasyon'}
       </h1>
@@ -626,6 +666,21 @@ export function ReservationFormPage() {
           onCreated={(guest) => {
             setGuests((prev) => [guest, ...prev]);
             setGuestId(guest.id);
+            setShowGuestModal(false);
+          }}
+          onPickExisting={async (picked) => {
+            // Re-read the list rather than build a row from the lookup's three
+            // fields: the Misafir field shows what the list row carries (the
+            // Sorunlu mark included), and a guest created by a colleague after
+            // this form opened is not in the list held here.
+            const fresh = await listGuests();
+            if (!fresh.some((g) => g.id === picked.id)) {
+              throw new Error(
+                'Bu misafir listenizde görünmüyor. Sayfayı yenileyip misafiri Misafir alanından seçin.',
+              );
+            }
+            setGuests(fresh);
+            setGuestId(picked.id);
             setShowGuestModal(false);
           }}
         />
@@ -954,11 +1009,9 @@ export function ReservationFormPage() {
           )}
 
           <div className="flex justify-end gap-2">
-            <Link to={backTo}>
-              <Button type="button" variant="secondary" disabled={saving}>
-                İptal
-              </Button>
-            </Link>
+            <Button type="button" variant="secondary" disabled={saving} onClick={goBack}>
+              İptal
+            </Button>
             <Button type="submit" loading={saving}>
               {isEdit ? 'Kaydet' : 'Oluştur'}
             </Button>

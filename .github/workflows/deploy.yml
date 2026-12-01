@@ -44,8 +44,26 @@ jobs:
         with:
           path: dist
 
+  # The fixtures in tests/ import the real modules from src/. They need Node
+  # 22.15+ (TypeScript type stripping and module.registerHooks), which is why
+  # this is its own job: the build above stays on Node 20.
+  # A failing check here means the site is NOT updated — `deploy` needs it.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm test
+
   deploy:
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-latest
     environment:
       name: github-pages

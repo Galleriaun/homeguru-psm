@@ -202,7 +202,11 @@ const WATCH_BORDER: Record<WatchTone, string> = {
 interface TileProps {
   to: string;
   label: string;
-  value: number | undefined;
+  /**
+   * undefined = still loading ("…"); null = this count could not be loaded
+   * ("—"). Neither is zero, and neither is shown as 0.
+   */
+  value: number | null | undefined;
   /**
    * Set only for "needs attention" metrics. When the value is > 0 the tile
    * takes this warning tone; at 0 it stays neutral like an informational tile.
@@ -211,7 +215,7 @@ interface TileProps {
 }
 
 function Tile({ to, label, value, watchTone }: TileProps) {
-  const active = watchTone !== undefined && (value ?? 0) > 0;
+  const active = watchTone !== undefined && typeof value === 'number' && value > 0;
   return (
     <Link
       to={to}
@@ -229,7 +233,16 @@ function Tile({ to, label, value, watchTone }: TileProps) {
           active && watchTone ? WATCH_NUMBER[watchTone] : 'text-stone-900 dark:text-stone-100',
         )}
       >
-        {value === undefined ? '…' : value}
+        {value === undefined ? (
+          '…'
+        ) : value === null ? (
+          // Could not be loaded. A dash, never 0: "0 Kirli Daire" would be a claim.
+          <span title="Yüklenemedi" aria-label="Yüklenemedi">
+            —
+          </span>
+        ) : (
+          value
+        )}
       </p>
     </Link>
   );

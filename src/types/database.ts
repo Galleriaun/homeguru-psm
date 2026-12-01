@@ -181,6 +181,12 @@ export type Database = {
           user_agent: string | null;
           created_at: string;
           last_seen_at: string;
+          /**
+           * Events switched off on THIS device (migration 148). null = the
+           * device has no list of its own yet and follows the account's
+           * notification_preferences; [] = everything on.
+           */
+          muted_events: string[] | null;
         };
         Insert: {
           id?: string;
@@ -191,6 +197,7 @@ export type Database = {
           user_agent?: string | null;
           created_at?: string;
           last_seen_at?: string;
+          muted_events?: string[] | null;
         };
         Update: {
           id?: string;
@@ -201,6 +208,7 @@ export type Database = {
           user_agent?: string | null;
           created_at?: string;
           last_seen_at?: string;
+          muted_events?: string[] | null;
         };
         Relationships: [];
       };
@@ -498,6 +506,13 @@ export type Database = {
           deleted_property_name: string | null;
           deleted_unit_name: string | null;
           note: string | null;
+          /**
+           * When the stay was completed (migration 146). Written only by the
+           * database (trigger reservations_status_bookkeeping): it is in Row
+           * and deliberately NOT in Insert / Update — a value sent by a client
+           * is ignored.
+           */
+          completed_at: string | null;
         };
         Insert: {
           id?: string;
@@ -1211,6 +1226,32 @@ export type Database = {
           _note?: string | null;
         };
         Returns: Database['public']['Tables']['guests']['Row'];
+      };
+      /**
+       * Migration 147. The guest(s) holding a TC kimlik / passport number, for
+       * the roles that make reservations. Writes one audit_log row per guest
+       * returned (GUEST_IDENTITY_LOOKUP).
+       */
+      find_guest_by_identity: {
+        Args: {
+          _tc_kimlik?: string | null;
+          _passport?: string | null;
+        };
+        Returns: {
+          id: string;
+          full_name: string;
+          phone: string | null;
+          /** 'tc' | 'passport' | 'tc+passport' */
+          matched: string;
+        }[];
+      };
+      /**
+       * Migration 146. { server_now, marks[], stays[] } for the Temizlik
+       * screen — read and validated by loadCleaningSnapshot().
+       */
+      cleaning_snapshot: {
+        Args: { p_lookback_days?: number };
+        Returns: Json;
       };
       set_cari_blocked: {
         Args: { _reservation_id: string; _blocked: boolean };
